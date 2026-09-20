@@ -6,3 +6,6 @@ mod agy;
 
 #[path = "integration/grok.rs"]
 mod grok;
+
+#[path = "integration/codex.rs"]
+mod codex;

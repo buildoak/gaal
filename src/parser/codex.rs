@@ -26,6 +26,7 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
     let mut forked_child_session = false;
     let mut child_stream_started = true;
     let mut skipped_fork_baseline_total: Option<i64> = None;
+    let mut conversation = ConversationState::default();
 
     loop {
         let mut line = String::new();
@@ -90,6 +91,7 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
                     // Parent session_meta copied into a forked child log.
                     continue;
                 }
+                conversation = ConversationState::default();
                 if !should_emit {
                     continue;
                 }
@@ -122,6 +124,8 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
                 if forked_child_session {
                     child_stream_started = true;
                 }
+                conversation
+                    .observe_turn(record.pointer("/payload/turn_id").and_then(Value::as_str));
                 if !should_emit {
                     continue;
                 }
@@ -161,89 +165,87 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
                     }
                     continue;
                 }
-                if !should_emit {
-                    continue;
-                }
                 let event_type = record
                     .pointer("/payload/type")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 match event_type {
+                    "task_started" => {
+                        if let Some(id) = record.pointer("/payload/turn_id").and_then(Value::as_str)
+                        {
+                            conversation.observe_turn(Some(id));
+                        } else {
+                            conversation = ConversationState::default();
+                        }
+                    }
                     "user_message" => {
-                        let content = event_msg_text_block(record.pointer("/payload/message"));
-                        events.push(SessionEvent {
-                            timestamp: ts.clone(),
-                            kind: EventKind::UserMessage { content },
-                        });
+                        if let Some(text) = legacy_user_text(&record) {
+                            let fresh =
+                                conversation.message(true, &text, &record, MessageSource::Legacy);
+                            if fresh && should_emit {
+                                events.push(SessionEvent {
+                                    timestamp: ts.clone(),
+                                    kind: EventKind::UserMessage {
+                                        content: vec![ContentBlock::Text(text)],
+                                    },
+                                });
+                            }
+                        }
                     }
                     "agent_message" => {
-                        let assistant_text = extract_assistant_text(&record, event_type);
-                        let content = assistant_text
-                            .map(|text| vec![ContentBlock::Text(text)])
-                            .unwrap_or_default();
-                        let model = record
-                            .pointer("/payload/model")
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
-
-                        events.push(SessionEvent {
-                            timestamp: ts.clone(),
-                            kind: EventKind::AssistantMessage {
-                                content,
-                                model,
-                                stop_reason: None,
-                            },
-                        });
+                        if !is_reasoning_message(&record) {
+                            if let Some(text) = extract_assistant_text(&record, event_type) {
+                                let fresh = conversation.message(
+                                    false,
+                                    &text,
+                                    &record,
+                                    MessageSource::Legacy,
+                                );
+                                if fresh && should_emit {
+                                    events.push(SessionEvent {
+                                        timestamp: ts.clone(),
+                                        kind: assistant_message(text, &record, None),
+                                    });
+                                }
+                            }
+                        }
                     }
                     "task_complete" => {
+                        conversation.pending_trigger = None;
                         let assistant_text = extract_assistant_text(&record, event_type);
-                        let model = record
-                            .pointer("/payload/model")
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
                         let stop_reason = extract_codex_stop_reason(&record);
 
-                        // Deduplicate: task_complete's last_agent_message often
-                        // repeats the preceding agent_message. Only emit an
-                        // AssistantMessage if the text is new.
-                        let is_duplicate = assistant_text.as_ref().is_none_or(|text| {
-                            events.iter().rev().any(|ev| {
-                                if let EventKind::AssistantMessage { content, .. } = &ev.kind {
-                                    content.iter().any(|block| {
-                                        if let ContentBlock::Text(prev) = block {
-                                            prev == text
-                                        } else {
-                                            false
-                                        }
-                                    })
-                                } else {
-                                    false
+                        // Compare only the latest reply in this turn, including
+                        // prefix records before an incremental offset.
+                        if let Some(text) = assistant_text {
+                            if conversation.latest_assistant.as_deref() != Some(text.as_str()) {
+                                conversation.latest_assistant = Some(text.clone());
+                                if should_emit {
+                                    events.push(SessionEvent {
+                                        timestamp: ts.clone(),
+                                        kind: assistant_message(
+                                            text,
+                                            &record,
+                                            Some(stop_reason.clone()),
+                                        ),
+                                    });
                                 }
-                            })
-                        });
-
-                        if !is_duplicate {
-                            let content = assistant_text
-                                .map(|text| vec![ContentBlock::Text(text)])
-                                .unwrap_or_default();
+                            }
+                        }
+                        conversation.pending_mirror = None;
+                        if should_emit {
                             events.push(SessionEvent {
                                 timestamp: ts.clone(),
-                                kind: EventKind::AssistantMessage {
-                                    content,
-                                    model,
-                                    stop_reason: Some(stop_reason.clone()),
+                                kind: EventKind::StopSignal {
+                                    reason: stop_reason,
                                 },
                             });
                         }
-
-                        events.push(SessionEvent {
-                            timestamp: ts.clone(),
-                            kind: EventKind::StopSignal {
-                                reason: stop_reason,
-                            },
-                        });
                     }
                     "token_count" => {
+                        if !should_emit {
+                            continue;
+                        }
                         // Codex emits duplicate token_count events per turn
                         // (one per rate-limit bucket: "codex", "codex_bengalfox",
                         // etc.).  All duplicates carry identical token counts but
@@ -316,7 +318,50 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
                     .and_then(Value::as_str)
                     .unwrap_or_default();
 
+                // Inter-agent metadata belongs to the next response item only.
+                let trigger_turn = conversation.pending_trigger.take().unwrap_or(false);
+                if payload_type == "message" {
+                    let role = record.pointer("/payload/role").and_then(Value::as_str);
+                    if matches!(role, Some("user" | "assistant")) && !is_reasoning_message(&record)
+                    {
+                        let user = role == Some("user");
+                        if let Some(text) = response_message_text(&record, user) {
+                            conversation.observe_turn(record.pointer("/payload/internal_chat_message_metadata_passthrough/turn_id").and_then(Value::as_str));
+                            let fresh =
+                                conversation.message(user, &text, &record, MessageSource::Response);
+                            if fresh && should_emit {
+                                events.push(SessionEvent {
+                                    timestamp: ts.clone(),
+                                    kind: if user {
+                                        EventKind::UserMessage {
+                                            content: vec![ContentBlock::Text(text)],
+                                        }
+                                    } else {
+                                        assistant_message(text, &record, None)
+                                    },
+                                });
+                            }
+                        }
+                    }
+                } else if payload_type == "agent_message" && trigger_turn {
+                    if let Some(text) = response_message_text(&record, false) {
+                        // A delivered task is a new user turn, not a mirror of
+                        // an ordinary response_item/message or legacy event.
+                        conversation.pending_mirror = None;
+                        conversation.latest_assistant = None;
+                        if should_emit {
+                            events.push(SessionEvent {
+                                timestamp: ts.clone(),
+                                kind: EventKind::UserMessage {
+                                    content: vec![ContentBlock::Text(text)],
+                                },
+                            });
+                        }
+                    }
+                }
+
                 if matches!(payload_type, "function_call" | "custom_tool_call") {
+                    conversation.pending_mirror = None;
                     let id = record
                         .pointer("/payload/call_id")
                         .and_then(Value::as_str)
@@ -339,6 +384,7 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
                     payload_type,
                     "function_call_output" | "custom_tool_call_output"
                 ) {
+                    conversation.pending_mirror = None;
                     if !should_emit {
                         continue;
                     }
@@ -378,6 +424,13 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
                     }
                 }
             }
+            "inter_agent_communication_metadata" => {
+                if !forked_child_session || child_stream_started {
+                    conversation.pending_trigger = record
+                        .pointer("/payload/trigger_turn")
+                        .and_then(Value::as_bool);
+                }
+            }
             _ => {}
         }
     }
@@ -385,11 +438,178 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
     Ok(events)
 }
 
-fn event_msg_text_block(value: Option<&Value>) -> Vec<ContentBlock> {
-    match value {
-        Some(Value::String(text)) => vec![ContentBlock::Text(text.to_string())],
-        Some(Value::Null) | None => Vec::new(),
-        Some(other) => vec![ContentBlock::Text(other.to_string())],
+#[derive(Clone, Copy, PartialEq)]
+enum MessageSource {
+    Legacy,
+    Response,
+}
+
+struct PendingMirror {
+    user: bool,
+    text: String,
+    id: Option<String>,
+    source: MessageSource,
+}
+
+#[derive(Default)]
+struct ConversationState {
+    pending_mirror: Option<PendingMirror>,
+    latest_assistant: Option<String>,
+    turn_id: Option<String>,
+    pending_trigger: Option<bool>,
+}
+
+impl ConversationState {
+    fn observe_turn(&mut self, id: Option<&str>) {
+        if let Some(id) = id {
+            if self
+                .turn_id
+                .as_deref()
+                .is_some_and(|previous| previous != id)
+            {
+                self.pending_mirror = None;
+                self.latest_assistant = None;
+                self.pending_trigger = None;
+            }
+            self.turn_id = Some(id.to_string());
+        }
+    }
+
+    fn message(&mut self, user: bool, text: &str, record: &Value, source: MessageSource) -> bool {
+        self.pending_trigger = None;
+        let id = record.pointer("/payload/id").and_then(Value::as_str);
+        let text = text.trim();
+        if self.pending_mirror.as_ref().is_some_and(|previous| {
+            previous.source != source
+                && previous.user == user
+                && previous.text == text
+                && match (previous.id.as_deref(), id) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                }
+        }) {
+            // Consume one counterpart. Repeated same-source messages remain real.
+            self.pending_mirror = None;
+            return false;
+        }
+        self.pending_mirror = Some(PendingMirror {
+            user,
+            text: text.to_string(),
+            id: id.map(str::to_string),
+            source,
+        });
+        self.latest_assistant = if user { None } else { Some(text.to_string()) };
+        true
+    }
+}
+
+fn assistant_message(text: String, record: &Value, stop_reason: Option<String>) -> EventKind {
+    EventKind::AssistantMessage {
+        content: vec![ContentBlock::Text(text)],
+        model: record
+            .pointer("/payload/model")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        stop_reason,
+    }
+}
+
+fn legacy_user_text(record: &Value) -> Option<String> {
+    record
+        .pointer("/payload/message")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            ["/payload/images", "/payload/local_images"]
+                .iter()
+                .any(|path| {
+                    record
+                        .pointer(path)
+                        .and_then(Value::as_array)
+                        .is_some_and(|images| !images.is_empty())
+                })
+                .then(|| "[Image]".to_string())
+        })
+}
+
+fn is_reasoning_message(record: &Value) -> bool {
+    ["/payload/channel", "/payload/phase"].iter().any(|path| {
+        matches!(
+            record.pointer(path).and_then(Value::as_str),
+            Some("analysis" | "reasoning")
+        )
+    })
+}
+
+fn setup_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "plugins.recommendations" | "agents_md.instructions" | "environments.environment_context"
+    )
+}
+
+fn whole_setup_block(text: &str) -> bool {
+    let text = text.trim();
+    (text.starts_with("# AGENTS.md instructions for ")
+        && text.contains("\n<INSTRUCTIONS>")
+        && text.ends_with("</INSTRUCTIONS>"))
+        || [
+            ("<environment_context>", "</environment_context>"),
+            ("<recommended_plugins>", "</recommended_plugins>"),
+        ]
+        .iter()
+        .any(|(start, end)| text.starts_with(start) && text.ends_with(end))
+}
+
+fn response_message_text(record: &Value, user: bool) -> Option<String> {
+    let blocks = record.pointer("/payload/content")?.as_array()?;
+    let kinds = record
+        .pointer("/payload/internal_chat_message_metadata_passthrough/content_item_kinds")
+        .and_then(Value::as_array);
+    // Misaligned labels cannot safely identify individual blocks. Entirely
+    // setup-labelled payloads are still unambiguously setup; otherwise use the
+    // narrow legacy wrapper fallback rather than assign a label to wrong text.
+    if user
+        && kinds.is_some_and(|kinds| {
+            !kinds.is_empty()
+                && kinds
+                    .iter()
+                    .all(|kind| kind.as_str().is_some_and(setup_kind))
+        })
+    {
+        return None;
+    }
+    let aligned_kinds = kinds.filter(|kinds| kinds.len() == blocks.len());
+    let mut texts = Vec::new();
+    let mut image = false;
+    for (index, block) in blocks.iter().enumerate() {
+        let kind = aligned_kinds.and_then(|kinds| kinds[index].as_str());
+        if user && kind.is_some_and(|kind| !kind.starts_with("user.")) {
+            continue;
+        }
+        match block.get("type").and_then(Value::as_str) {
+            Some("input_text" | "output_text" | "text") => {
+                if let Some(text) = block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    if !user || kind == Some("user.text") || !whole_setup_block(text) {
+                        texts.push(text);
+                    }
+                }
+            }
+            Some("input_image" | "image") if user => image = true,
+            _ => {} // Never stringify encrypted, media, reasoning, or unknown blocks.
+        }
+    }
+    if !texts.is_empty() {
+        Some(texts.join("\n"))
+    } else if image {
+        Some("[Image]".to_string())
+    } else {
+        None
     }
 }
 

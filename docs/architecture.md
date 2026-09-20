@@ -230,6 +230,38 @@ The path is deterministic:
 
 This split exists because the database is optimized for fast structured queries, while the raw files remain the authoritative detail source for transcript rendering, salt discovery, and subagent trace recovery.
 
+## Codex Conversation Records
+
+The Codex parser accepts both legacy `event_msg/user_message` and
+`event_msg/agent_message` records and modern `response_item/message` records.
+Only user and assistant roles become conversation events. Readable text blocks
+are joined in source order; assistant commentary and final answers are retained,
+while analysis/reasoning channels, encrypted content, and unknown blocks are
+excluded. Image-only user messages become `[Image]`; image payloads are never
+serialized into prompts. Text accompanying an image remains the prompt.
+
+Modern `internal_chat_message_metadata_passthrough.content_item_kinds` labels
+separate actual user input from setup, per content block. Explicit `user.text`
+wins even when the text quotes a setup wrapper. Without aligned labels, the
+parser excludes whole known AGENTS, environment, and plugin setup wrappers;
+misaligned payloads labelled entirely as setup are excluded as a whole. Arbitrary
+XML and ordinary instructions remain user text.
+
+A `response_item/agent_message` is a task prompt only when the associated
+`inter_agent_communication_metadata.trigger_turn` is true. Reports without that
+trigger do not invent user turns. `item_completed` mirrors are not emitters.
+Legacy/response mirrors are paired locally by role, text, and compatible IDs,
+preserving the first record's timestamp. Same-source repeats and messages in
+distinct turns remain distinct. `task_complete` suppresses only a repeat of the
+latest assistant reply in the current turn and always emits its stop signal.
+Incremental parsing scans the prefix to recover this state before emitting only
+new records; inherited fork context is excluded before updating the state.
+
+These parser changes do not repair historical index rows automatically. Existing
+rows need explicit reindexing, and previously skipped sources may need a rescan
+that accounts for the per-engine discovery cursor. See the skill troubleshooting
+reference before repairing a historical index.
+
 ## Codex Subagent Model
 
 Codex subagents do not use Claude's `toolUseResult.agentId -> subagents/agent-*.jsonl`

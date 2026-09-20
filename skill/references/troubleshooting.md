@@ -11,6 +11,25 @@
 
 ## Quick Diagnostics
 
+### Codex conversations missing after an upstream format change
+
+Current parsing supports legacy message events and modern
+`response_item/message` conversations, including child tasks carried by
+`response_item/agent_message` with `trigger_turn: true`. Setup records do not
+count as user turns. Assistant commentary and final replies remain visible once,
+including when a legacy event or `task_complete` mirrors them.
+
+Older binaries ignored modern prompts, so those sessions could be skipped as
+zero-turn noise or existing rows could lack replies. Updating the binary fixes
+new parsing; it does not automatically repair the existing index. Reindex an
+already indexed session explicitly with `gaal index reindex <id>`. Sessions
+previously skipped entirely require a cursor-aware backfill rescan (see
+**Backfill cursor stuck** above): `--force` alone does not bypass the discovery
+mtime cursor. Regenerate cached transcripts with `gaal transcript <id> --force`
+after a repair. Keep index repair separate from a parser build or test run.
+
+### Basic checks
+
 ```bash
 # Check if index exists and has data
 gaal index status | jq '{sessions: .sessions_total, facts: .facts_total, handoffs: .handoffs_total}'
