@@ -140,7 +140,9 @@ TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/gaal-run-all.XXXXXX")"
 mkdir -p "$TMP_ROOT/home" "$TMP_ROOT/gaal-home" "$TMP_ROOT/hermes-home"
 
 capture_gaal version --version
-assert_contains "$CAPTURED_OUT" "gaal 0.5.0"
+GAAL_PACKAGE_ID="$(cargo pkgid)"
+GAAL_PACKAGE_VERSION="${GAAL_PACKAGE_ID##*@}"
+assert_contains "$CAPTURED_OUT" "gaal $GAAL_PACKAGE_VERSION"
 
 capture_gaal top-help --help
 assert_contains "$CAPTURED_OUT" "Agent session observability CLI"

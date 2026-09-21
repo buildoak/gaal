@@ -1,5 +1,37 @@
 # Changelog
 
+## 2026-09-21 — 0.5.1
+
+This release includes the previously unpublished 0.5.0 source changes below.
+Users upgrading from 0.4.1 also gain native Grok Build support, source diagnostics,
+privacy controls, and the six-engine default backfill path.
+
+### Fixed
+- **Modern Codex conversations.** Parse `response_item/message` user prompts,
+  commentary, and final answers, plus child tasks explicitly marked to trigger
+  a turn. Setup records, reasoning, encrypted content, and unknown blocks do
+  not become user prompts. Image-only prompts use a safe placeholder.
+- **Codex mirrors and incremental parsing.** Pair legacy and modern message
+  mirrors locally, preserve legitimate repeated messages, and suppress only
+  the current turn's repeated completion reply. Incremental parsing retains
+  the prefix state needed to avoid double-counting across byte offsets.
+- **Handoff execution and metadata.** Reducer timeout budgeting accounts for
+  provider grace periods, and Grok handoff plans preserve the source engine
+  separately from the worker engine.
+- **Stable fixture checks.** Agy and Grok integration tests use explicit dates
+  aligned with their sanitized fixtures, including negative privacy searches.
+  Unchanged-session checks no longer depend on checkout or unpack timestamps.
+  Codex regressions cover root and child conversations, mirrors, image privacy,
+  incremental offsets, and isolated indexing and rendering. The CLI version
+  smoke check reads the package version from Cargo.
+
+### Upgrade notes
+- Parser updates do not automatically repair historical index rows. Use
+  explicit reindexing for existing sessions and a cursor-aware backfill rescan
+  for previously skipped sources; `--force` alone does not bypass the discovery
+  mtime cursor. Regenerate cached transcripts after repair. See the
+  [troubleshooting reference](skill/references/troubleshooting.md).
+
 ## 2026-07-10 — 0.5.0
 
 ### Added
