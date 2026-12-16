@@ -578,17 +578,9 @@ fn parent_subagent_description(
 
 fn first_user_prompt(conn: &Connection, session_id: &str) -> Result<Option<String>, GaalError> {
     let prompt = conn
-        .query_row(
-            r#"
-            SELECT detail
-            FROM facts
-            WHERE session_id = :session_id AND fact_type = 'user_prompt'
-            ORDER BY COALESCE(turn_number, 0) ASC, ts ASC, id ASC
-            LIMIT 1
-            "#,
-            rusqlite::named_params! { ":session_id": session_id },
-            |row| row.get::<_, Option<String>>(0),
-        )
+        .query_row(queries::LIST_FIRST_PROMPT, [session_id], |row| {
+            row.get::<_, Option<String>>(0)
+        })
         .optional()?
         .flatten();
 

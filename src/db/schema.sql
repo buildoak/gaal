@@ -146,6 +146,12 @@ CREATE TABLE IF NOT EXISTS meta (
 
 CREATE INDEX IF NOT EXISTS idx_facts_session_ts ON facts(session_id, ts);
 CREATE INDEX IF NOT EXISTS idx_facts_type_ts ON facts(fact_type, ts);
+-- A transcript can ask for the first prompt of hundreds of children.
+-- Keep both equality columns so even a new database without statistics
+-- favors this lookup over scanning every prompt for each child.
+CREATE INDEX IF NOT EXISTS idx_facts_session_prompt
+    ON facts(session_id, fact_type, turn_number, ts)
+    WHERE fact_type = 'user_prompt';
 CREATE INDEX IF NOT EXISTS idx_facts_subject ON facts(subject);
 CREATE INDEX IF NOT EXISTS idx_sessions_jsonl_path ON sessions(jsonl_path);
 CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_id);

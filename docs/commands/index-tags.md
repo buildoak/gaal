@@ -59,6 +59,12 @@ Markdown in place. Check stderr for cache warnings. A later refresh or
 `gaal transcript` can retry after the source settles. Explicit directory
 exports retain their own overwrite rules.
 
+The first writable open adds a small SQLite index of user prompts. It
+lets session lists and transcripts find each child's first prompt without
+scanning other sessions' prompts. Existing read-only stores remain readable.
+An ordinary backfill adds the index without reparsing old rollouts. No
+forced rebuild is needed for this change.
+
 `--engine codex` returns a failure status on incomplete work. Always check
 the JSON error count on mixed-engine scans. Dry-run previews discovery and
 checkpoint eligibility. It cannot certify every compressed record.
