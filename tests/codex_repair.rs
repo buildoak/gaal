@@ -1613,3 +1613,25 @@ fn changed_pending_generation_cannot_acknowledge_an_older_publication() {
         assert_eq!(search_prompt(&p, term), 0);
     }
 }
+
+#[test]
+fn internal_transcripts_wait_for_search_publication() {
+    let p = Profile::new();
+    p.backfill(&[]);
+    p.db()
+        .execute_batch(
+            "CREATE TRIGGER halt_index BEFORE DELETE ON meta WHEN OLD.key='search:pending'
+        BEGIN SELECT RAISE(ABORT,'stop before markdown'); END;",
+        )
+        .unwrap();
+    fs::write(p.path(ROOT), plain()).unwrap();
+    let result = p.run(&["index", "backfill", "--engine", "codex", "--with-markdown"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("stop before markdown"));
+    let output = p.0.join("gaal/data/codex/sessions/2026/12/01/0000a001.md");
+    assert!(!output.exists());
+    p.db().execute("DROP TRIGGER halt_index", []).unwrap();
+    p.backfill(&["--with-markdown", "--force"]);
+    assert!(fs::read_to_string(output).unwrap().contains("prompt-one"));
+    assert_eq!(search_prompt(&p, "prompt"), 1);
+}

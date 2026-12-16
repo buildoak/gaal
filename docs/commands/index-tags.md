@@ -53,6 +53,12 @@ returns exit 10 until a successful refresh. A concurrent writer can also leave
 new work pending. Retry the ordinary backfill and check `index status`.
 Keep one scheduled writer per Gaal home.
 
+With `--with-markdown`, search becomes available before the private
+transcript cache finishes rendering. A changing rollout can leave the prior
+Markdown in place. Check stderr for cache warnings. A later refresh or
+`gaal transcript` can retry after the source settles. Explicit directory
+exports retain their own overwrite rules.
+
 `--engine codex` returns a failure status on incomplete work. Always check
 the JSON error count on mixed-engine scans. Dry-run previews discovery and
 checkpoint eligibility. It cannot certify every compressed record.

@@ -139,7 +139,7 @@ pub fn run_backfill(args: BackfillArgs) -> Result<(), GaalError> {
         .or_else(|| load_config().markdown_output_dir);
 
     // --output-dir (or config default) implies --with-markdown.
-    let with_markdown = args.with_markdown || output_dir.is_some();
+    let mut cache_queue = (args.with_markdown && output_dir.is_none()).then(Vec::new);
 
     let mut conn = open_db()?;
 
@@ -175,7 +175,7 @@ pub fn run_backfill(args: BackfillArgs) -> Result<(), GaalError> {
             newer_than,
             args.since.as_deref(),
             repair::Intent::backfill(args.force, pending.as_deref()),
-            with_markdown,
+            cache_queue.as_mut(),
             output_dir.as_deref(),
             &invalid_codex_error_sessions,
             &mut summary,
@@ -214,6 +214,16 @@ pub fn run_backfill(args: BackfillArgs) -> Result<(), GaalError> {
     refresh_search(&conn)?;
     if let Some(token) = completed_repair {
         repair::complete(&conn, &token)?;
+    }
+
+    // Rendering a long transcript may take much longer than updating the
+    // facts. Publish searchable history first. Revalidate every source before
+    // replacing its cache and retain the previous file if a writer raced us.
+    for session in cache_queue.into_iter().flatten() {
+        match generate_session_markdown(&conn, &session) {
+            Ok(path) => eprintln!("  -> markdown: {}", path.display()),
+            Err(err) => eprintln!("  -> markdown error: {err}"),
+        }
     }
 
     if let Some(output_dir) = &output_dir {
@@ -274,7 +284,7 @@ fn run_engine_pass(
     newer_than: Option<SystemTime>,
     since: Option<&str>,
     intent: repair::Intent<'_>,
-    with_markdown: bool,
+    mut cache_queue: Option<&mut Vec<DiscoveredSession>>,
     output_dir: Option<&Path>,
     invalid_codex_error_sessions: &HashSet<String>,
     summary: &mut BackfillSummary,
@@ -306,69 +316,25 @@ fn run_engine_pass(
                     session.id,
                     session.path.display()
                 );
-                if with_markdown {
-                    if let Some(output_dir) = output_dir {
-                        match write_session_markdown_to_dir(conn, &session, output_dir, true) {
-                            Ok(WriteOutcome::Written(md_path)) => {
-                                *summary.markdown_written.as_mut().unwrap() += 1;
-                                eprintln!("  -> markdown: {}", md_path.display());
-                            }
-                            Ok(WriteOutcome::Skipped) => {
-                                *summary.markdown_skipped.as_mut().unwrap() += 1;
-                            }
-                            Err(err) => {
-                                eprintln!("  -> markdown error: {err}");
-                            }
-                        }
-                    } else {
-                        match generate_session_markdown(conn, &session) {
-                            Ok(md_path) => {
-                                eprintln!("  -> markdown: {}", md_path.display());
-                            }
-                            Err(err) => {
-                                eprintln!("  -> markdown error: {err}");
-                            }
-                        }
-                    }
+                if let Some(queue) = &mut cache_queue {
+                    queue.push(session);
+                } else if let Some(dir) = output_dir {
+                    export_markdown(conn, &session, dir, true, summary);
                 }
             }
             Ok(IndexOutcome::Skipped) => {
                 summary.skipped += 1;
                 eprintln!("[{}/{}] skipped {}", idx + 1, total, session.id);
-                // Even for index-skipped sessions, write markdown if output-dir
-                // is set and the file doesn't exist yet.
-                if let Some(output_dir) = output_dir {
-                    match write_session_markdown_to_dir(conn, &session, output_dir, false) {
-                        Ok(WriteOutcome::Written(md_path)) => {
-                            *summary.markdown_written.as_mut().unwrap() += 1;
-                            eprintln!("  -> markdown: {}", md_path.display());
-                        }
-                        Ok(WriteOutcome::Skipped) => {
-                            *summary.markdown_skipped.as_mut().unwrap() += 1;
-                        }
-                        Err(err) => {
-                            eprintln!("  -> markdown error: {err}");
-                        }
-                    }
-                } else if with_markdown {
-                    // Refresh a missing or stale internal cache, but leave
-                    // external exports under the caller's overwrite policy.
+                if let Some(queue) = &mut cache_queue {
                     match default_session_markdown_path(conn, &session) {
-                        Ok(md_path) if needs_internal_markdown(conn, &session, &md_path) => {
-                            match generate_session_markdown(conn, &session) {
-                                Ok(md_path) => {
-                                    eprintln!("  -> markdown: {}", md_path.display());
-                                }
-                                Err(err) => {
-                                    eprintln!("  -> markdown error: {err}");
-                                }
-                            }
+                        Ok(path) if needs_internal_markdown(conn, &session, &path) => {
+                            queue.push(session)
                         }
                         Ok(_) => {}
-                        Err(err) => {
-                            eprintln!("  -> markdown error: {err}");
-                        }
+                        Err(err) => eprintln!("  -> markdown error: {err}"),
                     }
+                } else if let Some(dir) = output_dir {
+                    export_markdown(conn, &session, dir, false, summary);
                 }
             }
             Err(err) => {
@@ -1489,6 +1455,23 @@ fn generate_session_markdown(
 enum WriteOutcome {
     Written(PathBuf),
     Skipped,
+}
+
+fn export_markdown(
+    conn: &Connection,
+    session: &DiscoveredSession,
+    dir: &Path,
+    overwrite: bool,
+    summary: &mut BackfillSummary,
+) {
+    match write_session_markdown_to_dir(conn, session, dir, overwrite) {
+        Ok(WriteOutcome::Written(path)) => {
+            *summary.markdown_written.get_or_insert(0) += 1;
+            eprintln!("  -> markdown: {}", path.display());
+        }
+        Ok(WriteOutcome::Skipped) => *summary.markdown_skipped.get_or_insert(0) += 1,
+        Err(err) => eprintln!("  -> markdown error: {err}"),
+    }
 }
 
 /// Write a session's markdown to `<output_dir>/YYYY/MM/DD/<short-id>.md`.
