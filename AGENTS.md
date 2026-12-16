@@ -64,7 +64,7 @@ Primary commands:
 | Discovery | `ls`, `search`, `who`, `resolve` |
 | Reading | `inspect`, `transcript`, `activity` |
 | Continuity | `recall`, `create-handoff`, `salt`, `find-salt` |
-| Maintenance | `index backfill`, `index status`, `index reindex`, `index prune`, `index recover-orphans`, `tag` |
+| Maintenance | `index backfill`, `index status`, `index reindex`, `index prune`, `index repair-codex-tags`, `index recover-orphans`, `tag` |
 
 Default output is JSON for agent use. `-H` is for human-readable tables/cards.
 Do not introduce human-only output as the only parseable surface for a workflow.

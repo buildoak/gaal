@@ -57,15 +57,30 @@ may describe intended calls, but facts are emitted from executed action records
 such as `RUN_COMMAND`, `VIEW_FILE`, `LIST_DIRECTORY`, `GREP_SEARCH`,
 `SEARCH_WEB`, and `GENERATE_IMAGE`.
 
+### Native Codex executions
+
+A modern terminal event has `type=event_msg`, `payload.type=item_completed`
+and `payload.item.type=CommandExecution`. The full thread ID and item ID
+identify an execution. Equal command strings can represent different runs.
+One outer tool request can contain several commands.
+
+Use `inspect <id> --turns --commands` to see both arrays. Join
+`execution.turn_id` to the corresponding turn for model and effort. A
+session can resume with different settings. A missing link is unknown.
+The optional execution object carries status, working directory and duration
+when recorded. A legacy command can lack that object. Review
+[coverage states and examples](commands/drill-down.md) before concluding
+that a command never ran.
+
 ## Exit Code Reference
 
 | Code | Meaning | Agent response |
 |------|---------|----------------|
 | `0` | Success | Process output normally |
-| `1` | No results | Widen search/filter parameters |
+| `1` | Empty result or operational error | Check the error and hint before widening the query. A strict recall miss suppresses unrelated suggestions. |
 | `2` | Ambiguous ID | Provide a longer ID prefix |
 | `3` | Not found | Verify the ID exists with `gaal ls` |
-| `10` | Missing index | Run `gaal index backfill` |
+| `10` | Missing index or pending search refresh | Check `index status` and let an active writer finish. See [recovery](codex-upgrade.md) before restarting a failed pass. |
 | `11` | Parse error | Check input format |
 
 ## inspect Output Shapes
@@ -77,6 +92,7 @@ Default behavior:
 Focused flags:
 
 - `--files`, `--commands`, `--errors`, `--git`, `--trace` swap in specific payloads
+- `--turns` shows native Codex turns and source coverage. Add `--commands` to include command entries.
 
 Batch mode:
 
@@ -300,16 +316,16 @@ the raw Grok source files.
 
 These commands rebuild Tantivy:
 
-- `index backfill` (only when at least one engine indexed new sessions on that run)
+- `index backfill` after changes, pending refresh or an incompatible search index
 - `index reindex`
 - `index prune`
 - `index recover-orphans`
 
 ## Codex Subagent JSONL Schema
 
-Codex subagent tracking uses two JSONL surfaces: the child rollout's own
-`session_meta` record for identity, and the parent rollout's `response_item`
-function-call records for lifecycle metadata.
+The child rollout's own `session_meta` record provides identity. The parent
+can carry native `SubAgentActivity` items or older function-call pairs.
+Discovery reads archived and current `.jsonl` and `.jsonl.zst` files.
 
 ### Child Side: `session_meta`
 
@@ -327,6 +343,20 @@ Interpretation:
 - `payload.source.subagent.role` is the child-side subagent role hint.
 - `payload.source.subagent.nickname` is the child-side nickname hint.
 - `payload.model` and `payload.cwd` describe the child rollout environment.
+
+Current headers can give the parent in `parent_thread_id` or
+`source.subagent.thread_spawn.parent_thread_id`. A child can inherit a
+prefix of the parent's conversation. Gaal uses the recorded history
+boundary and identity information to isolate owned events. For details
+see the [architecture](architecture.md#codex-subagent-model).
+
+### Native parent events
+
+In `event_msg/item_completed`, a `SubAgentActivity` carries
+`agent_thread_id` and `kind`. A `started` observation can establish
+a parent-side entry. Later `completed`, `failed` and `cancelled`
+observations update known entries by full child ID. Some modern sources
+omit the dispatch prompt or tool usage, so check the child directly.
 
 ### Parent Side: `spawn_agent`
 

@@ -283,7 +283,8 @@ gaal ls --cwd /path/to/project --aggregate -H
 `gaal` is read-only by default, but not every command is harmless.
 
 - Read-only commands are the safe default for agents
-- Mutation commands include `create-handoff`, `index backfill`, `index reindex`, `index prune`, `index recover-orphans`, and `tag`
+- Mutation commands include `create-handoff`, `index backfill`, `index reindex`, `index prune`, `index recover-orphans`, `index repair-codex-tags --apply`, and `tag`.
+- Preview legacy [Codex tag links](commands/index-tags.md#index-repair-codex-tags) separately. Treat the JSON as private. A preview alone conveys no permission to apply changes.
 - `create-handoff` dispatches to an LLM/agent backend and may consume subscription quota, API credits, metered usage, or local compute. `agent-mux` is optional for core Gaal and is the preferred default backend for real handoff delivery once configured.
 - Use `--dry-run` before any handoff generation. It previews handoff planning; it is not a broad promise that unrelated setup, index, or DB initialization cannot happen elsewhere.
 - `index backfill` reads local source artifacts and writes derived state under

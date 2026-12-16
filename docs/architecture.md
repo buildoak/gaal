@@ -327,8 +327,9 @@ trace lives at a deterministic child path:
 Codex does not have that file layout or that identifier path. Instead:
 
 - Child identity comes from the child's own `session_meta`, especially `forked_from_id`.
-- Parent fleet metadata comes from parent `response_item` records containing `spawn_agent`,
-  `wait_agent`, and `close_agent` function calls and outputs.
+- Parent fleet metadata can come from native `SubAgentActivity` items or from
+  `response_item` records containing `spawn_agent`, `wait_agent` and `close_agent`
+  function calls and outputs.
 
 In other words, Claude is parent-first for identity and summary metadata, while Codex is child-first
 for identity and parent-assisted for summary metadata.
@@ -337,7 +338,7 @@ The Codex implementation therefore uses a two-source pattern specific to Codex:
 
 1. Child `session_meta` in the child's own JSONL provides identity. This is where `id`,
    `forked_from_id`, `agent_role`, and `agent_nickname` originate.
-2. Parent function-call history provides fleet metadata. `spawn_agent` yields the dispatched
+2. Native parent items provide lifecycle state by child thread ID. When function-call history is present, it supplies additional evidence. `spawn_agent` yields the dispatched
    prompt and `agent_type`; `close_agent` yields terminal status; `wait_agent` records lifecycle
    progress even though it is not the primary identity source.
 

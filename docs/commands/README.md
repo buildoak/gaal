@@ -17,7 +17,7 @@ table or card is more useful.
 
 | Command | Use |
 | --- | --- |
-| [`gaal inspect`](drill-down.md) | Inspect one or more sessions with focused views for files, commands, errors, tokens, or trace metadata. |
+| [`gaal inspect`](drill-down.md) | Inspect one or more sessions with focused views for native turns, files, commands, errors, tokens, or trace metadata. |
 | [`gaal transcript`](drill-down.md) | Locate or print a deterministic markdown transcript for a session. |
 | [`gaal activity`](activity.md) | Render source-backed activity slices across a time window. |
 

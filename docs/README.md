@@ -21,6 +21,7 @@ gaal recall "auth refactor" --format brief
 ## Table of Contents
 
 - [Getting Started](getting-started.md) -- build, install, first commands
+- [Codex upgrade](codex-upgrade.md) covers historical repair, acceptance and rollback.
 - [Philosophy](philosophy.md) -- core principles behind the tool
 - [Architecture](architecture.md) -- data model, two-source subagent model, session lifecycle
 - [Commands](commands/README.md) -- full command reference (one page per command group)

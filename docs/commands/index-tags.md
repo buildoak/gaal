@@ -222,7 +222,11 @@ Run with `--dry-run` first. This is an admin-only recovery tool, not part of nor
 
 ## Operational Note
 
-Any command that mutates facts rebuilds the Tantivy index afterwards. Rebuild triggers include `gaal index backfill` (only when at least one engine indexed new sessions), `gaal index reindex`, `gaal index prune`, and `gaal index recover-orphans`.
+Commands that mutate facts refresh the Tantivy index. These include
+`gaal index backfill`, `gaal index reindex`, `gaal index prune` and
+`gaal index recover-orphans`. A backfill can also complete a pending search
+refresh or replace an incompatible index with no new session rows. A tag
+repair changes only relational links.
 
 # `gaal tag`
 
