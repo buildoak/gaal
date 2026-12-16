@@ -653,6 +653,7 @@ Run `gaal --help` and `gaal <command> --help` for the full current contract.
 | `gaal index status` | Show index health and counts. |
 | `gaal index reindex <id>` | Force re-index of one session. |
 | `gaal index prune --before <date>` | Remove old indexed facts before a date. |
+| `gaal index repair-codex-tags` | Preview exact legacy Codex tag repairs. [Review and apply separately](docs/commands/index-tags.md#index-repair-codex-tags). |
 | `gaal index recover-orphans --dry-run` | Preview recovery of orphaned subagent files before writing derived rows. |
 | `gaal tag <id> <tag>` | Add a local tag to a session. |
 | `gaal tag <id> --remove <tag>` | Remove a local tag from a session. |

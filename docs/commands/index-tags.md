@@ -167,6 +167,38 @@ Output:
 
 - JSON object with `before` and `deleted`
 
+## `index repair-codex-tags`
+
+Legacy databases can have a tag keyed by a full Codex UUID with no matching
+session row. Run this optional step after indexing and checking a backup.
+Pause writers. The default preview and `--dry-run` do the same read-only work.
+
+```bash
+umask 077
+gaal index repair-codex-tags --dry-run > tag-review.json
+```
+
+Review every assignment privately. The JSON contains tags, native IDs, source
+file metadata and the database path. The human view (`-H`) shows counts only.
+Keep the original JSON intact. If you approve the whole list for this home, run
+
+```bash
+gaal index repair-codex-tags --apply tag-review.json
+gaal index repair-codex-tags
+gaal index status
+```
+
+Both the rollout filename and its bounded metadata header must identify the
+same full lowercase UUID. The current, completely indexed Codex source must
+resolve uniquely to the destination. Aliases, missing or changed sources,
+suffix collisions and duplicate destination tags stay untouched. A nonzero
+`remaining` count can include rows from other engines. Investigate separately.
+
+Apply rechecks the plan inside one write transaction. Any mismatch or failed
+update cancels the operation. The result reports `orphaned` and `repairable`
+before the operation, then `repaired` and `remaining`. Only tag links change.
+An ordinary backfill never invokes this command.
+
 ## `index recover-orphans`
 
 One-off recovery for subagent JSONL files orphaned when Claude Code's 30-day cleanup deletes parent session files. Scans `~/.claude/projects/` for subagent files whose parent session is missing or unlinked, creates ghost parent records tagged `_recovered`, and indexes the orphaned subagents.

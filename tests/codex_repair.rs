@@ -1194,3 +1194,112 @@ fn resuming_force_respects_the_order_of_explicit_repair_and_prune() {
         );
     }
 }
+
+fn tagged_profile() -> Profile {
+    let p = Profile::new();
+    fs::write(p.path(ROOT), plain()).unwrap();
+    p.backfill(&[]);
+    let c = p.db();
+    c.pragma_update(None, "foreign_keys", false).unwrap();
+    for (id, tag) in [
+        (ROOT, "design"),
+        (ROOT, "review"),
+        (SHORT, "shared"),
+        (ROOT, "shared"),
+        (OTHER, "collision"),
+    ] {
+        c.execute(
+            "INSERT INTO session_tags(session_id,tag) VALUES(?1,?2)",
+            [id, tag],
+        )
+        .unwrap();
+    }
+    p
+}
+
+#[test]
+fn codex_tag_preview_is_read_only_and_exact() {
+    let empty = Profile::new();
+    assert_eq!(empty.cli(&["index", "repair-codex-tags"])["repairable"], 0);
+    assert!(!empty.0.join("gaal").exists());
+    let p = tagged_profile();
+    p.backfill(&["--force"]);
+    let plan = p.cli(&["index", "repair-codex-tags", "--dry-run"]);
+    assert_eq!(plan, p.cli(&["index", "repair-codex-tags"]));
+    assert_eq!(plan["dry_run"], true);
+    assert_eq!(plan["orphaned"], 4);
+    assert_eq!(plan["repairable"], 2);
+    assert_eq!(plan["assignments"][0]["tag"], "design");
+    assert_eq!(plan["assignments"][0]["thread_id"], ROOT);
+    assert_eq!(plan["assignments"][0]["session_id"], SHORT);
+    assert_eq!(p.count("SELECT count(*) FROM pragma_foreign_key_check"), 4);
+    let file = p.0.join("plan.json");
+    fs::write(&file, plan.to_string()).unwrap();
+    let apply = [
+        "index",
+        "repair-codex-tags",
+        "--apply",
+        file.to_str().unwrap(),
+    ];
+    let out = p.cli(&apply);
+    assert_eq!(out["dry_run"], false);
+    assert_eq!(out["repaired"], 2);
+    assert_eq!(out["remaining"], 2);
+    assert_eq!(p.count("SELECT count(*) FROM session_tags"), 5);
+    assert_eq!(
+        p.count("SELECT count(*) FROM session_tags WHERE session_id='0000a001'"),
+        3
+    );
+    assert_eq!(p.count("SELECT count(*) FROM pragma_foreign_key_check"), 2);
+    assert_eq!(p.cli(&["index", "repair-codex-tags"])["repairable"], 0);
+    assert!(!p.run(&apply).status.success());
+}
+
+#[test]
+fn codex_tag_repair_rejects_changed_reviews_and_sources() {
+    let p = tagged_profile();
+    let file = p.0.join("plan.json");
+    let apply = [
+        "index",
+        "repair-codex-tags",
+        "--apply",
+        file.to_str().unwrap(),
+    ];
+    let preview = ["index", "repair-codex-tags"];
+    let plan = p.cli(&preview);
+    let mut altered = plan.clone();
+    altered["assignments"][0]["tag"] = json!("new");
+    fs::write(&file, altered.to_string()).unwrap();
+    assert!(!p.run(&apply).status.success());
+    fs::write(&file, plan.to_string()).unwrap();
+    let other = tagged_profile();
+    assert!(!other.run(&apply).status.success());
+    append(&p.path(ROOT), &start("more", "next"));
+    assert_eq!(p.cli(&preview)["repairable"], 0);
+    assert!(!p.run(&apply).status.success());
+    p.backfill(&[]);
+    assert_eq!(p.cli(&preview)["repairable"], 2);
+    assert!(!p.run(&apply).status.success());
+    p.db().execute("INSERT INTO session_aliases(alias,session_id,engine,scheme,counter,created_at) VALUES(?1,?2,'codex','test',0,1)",[ROOT,SHORT]).unwrap();
+    assert_eq!(p.cli(&preview)["repairable"], 0);
+    assert_eq!(p.count("SELECT count(*) FROM pragma_foreign_key_check"), 4);
+}
+
+#[test]
+fn codex_tag_repair_is_atomic_on_database_failure() {
+    let p = tagged_profile();
+    let plan = p.cli(&["index", "repair-codex-tags"]);
+    p.db().execute_batch("CREATE TRIGGER stop_repair BEFORE UPDATE ON session_tags WHEN OLD.tag='review' BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    let file = p.0.join("plan.json");
+    fs::write(&file, plan.to_string()).unwrap();
+    let out = p.run(&[
+        "index",
+        "repair-codex-tags",
+        "--apply",
+        file.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("stop"));
+    assert_eq!(p.cli(&["index", "repair-codex-tags"]), plan);
+    assert_eq!(p.count("SELECT count(*) FROM pragma_foreign_key_check"), 4);
+}

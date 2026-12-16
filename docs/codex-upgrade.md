@@ -59,7 +59,9 @@ A pending search refresh blocks search with exit 10 until publication finishes.
 - Require successful exit, zero errors, no pending search refresh and no
   unexplained retries or unresolved parent links. Review old unmatched IDs
   and orphaned tags against the original snapshot. Never reassign tags based
-  on a similar suffix.
+  on a similar suffix. Review [exact Codex tag links](commands/index-tags.md#index-repair-codex-tags)
+  separately after checking index coverage. A preview from the rehearsal
+  database cannot authorize changes to the live database.
 - Reconcile source UUIDs against the current and archived trees. A compressed
   copy of the same UUID represents one thread. A catalog entry without a
   rollout cannot provide a transcript. Additional historical rollouts can

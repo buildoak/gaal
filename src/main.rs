@@ -383,6 +383,15 @@ enum IndexCommand {
         #[arg(long)]
         before: String,
     },
+    /// Preview legacy tag links to verified Codex threads. Apply only a reviewed JSON preview.
+    RepairCodexTags {
+        /// Read-only preview (default). Save JSON without -H for review.
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+        /// Apply the complete matching preview atomically to this index.
+        #[arg(long, value_name = "PREVIEW.json")]
+        apply: Option<PathBuf>,
+    },
     /// Recover orphaned subagent files whose parent JSONL was deleted.
     #[command(name = "recover-orphans")]
     RecoverOrphans {
@@ -747,6 +756,9 @@ fn run(cli: Cli) -> Result<(), GaalError> {
             IndexCommand::Prune { before } => {
                 let args = gaal::commands::index::PruneArgs { before };
                 gaal::commands::index::run_prune(args)
+            }
+            IndexCommand::RepairCodexTags { apply, .. } => {
+                gaal::commands::index::run_repair_codex_tags(apply.as_deref(), human)
             }
             IndexCommand::RecoverOrphans { dry_run } => {
                 let args = gaal::commands::index::RecoverOrphansArgs { dry_run };

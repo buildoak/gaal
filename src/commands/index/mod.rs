@@ -4,6 +4,9 @@ mod codex;
 mod legacy;
 mod recover_orphans;
 mod repair;
+mod tags;
+
+pub use tags::run_repair_codex_tags;
 
 pub(crate) use codex::{indexed_codex_stamp, CodexSourceStamp};
 

@@ -8,6 +8,8 @@
 - Preview or repair historical gaps with `index backfill --engine codex --force`.
   Checkpoint complete input, retain prior evidence on invalid replacement,
   retry interrupted work and flag incomplete search publication.
+- Preview legacy Codex tag repairs separately. Only a matching, reviewed
+  JSON plan can move verified full-UUID links in one transaction.
 - Count filtered matches before limiting search and attribution. Distinguish
   topic misses from unrelated handoffs and report source freshness separately
   from generation dates. Preserve the existing chunk-manifest compatibility field.
