@@ -198,6 +198,27 @@ enable scheduled indexing, install agent-mux, or generate handoffs unless I
 explicitly approve that step.
 ```
 
+## Recover a Codex decision
+
+```bash
+gaal index status
+gaal search "release approval" --engine codex --field prompts --since 7d --limit 5
+gaal inspect <session-id> --turns --commands
+gaal recall "release approval" --strict --format summary
+```
+
+Search uses indexed facts. Recall uses generated handoffs, which may be missing,
+stale or unrelated to the query. Check `match_kind` and `coverage` before relying
+on a summary. A long-running thread can switch models or efforts. Use
+`inspect --turns` to identify the native turn behind a command.
+
+Upgrading an older index? Read the [Codex migration and verification guide](docs/codex-upgrade.md)
+before rebuilding. A preview is safe to run without changing indexed history.
+
+```bash
+gaal index backfill --engine codex --force --dry-run
+```
+
 ## What Agents Can Do With Gaal
 
 Gaal is not a nicer log browser. It is a way for agents to operate over their
@@ -237,7 +258,7 @@ uses the result to continue the job.
 
 3. Audit fanouts and tune weaker models
 
-   A practical loop: launch 20 `gpt-5.4-mini` xhigh workers, then use Gaal to
+   A practical loop: launch 20 `gpt-6-luna` xhigh workers, then use Gaal to
    inspect the failures as a corpus. Which commands failed? Which files did
    agents miss? Which prompt shape collapsed? Fix the tool contract, tighten the
    prompt, run again. This is the 100x workflow for making weaker, cheaper
@@ -289,7 +310,7 @@ validated locally; it is not a declared minimum.
 
 | Engine | Source | Last known working harness | Status |
 | --- | --- | --- | --- |
-| Codex | `~/.codex/sessions/.../rollout-*.jsonl` | `codex-cli 0.141.0` | Supported |
+| Codex | `$CODEX_HOME` or `~/.codex`, both `sessions` and `archived_sessions`, plain or Zstandard JSONL | `codex-cli 0.177.3` and `0.178.0` | Supported |
 | Claude Code | `~/.claude/projects/.../*.jsonl` | `2.1.126 (Claude Code)` | Supported |
 | Antigravity CLI (`agy`) | `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl`, falling back to `transcript.jsonl` | `agy 1.0.11` | Supported |
 | Hermes Agent | `~/.hermes/state.db` or `HERMES_STATE_DB` / `HERMES_HOME` overrides | `state.db` schema `6`; binary version not exposed | Experimental |

@@ -21,6 +21,7 @@ Flags:
 - `--engine <claude|codex|gemini|agy|hermes|grok>`
 - `--since <date|timestamp>`
 - `--force`
+- `--dry-run` previews candidates and reports `would_index` without publishing changes
 - `--with-markdown`
 - `--output-dir <path>`: implies `--with-markdown`
 - `-H`, `--human`
@@ -32,21 +33,22 @@ Output:
 
 ### Incremental behavior
 
-`index backfill` is incremental. An unfiltered run includes every supported
-engine, including Grok; `--engine` narrows that run. Each engine keeps its own
-mtime cursor in the `meta` SQLite table, for example `backfill:claude`,
-`backfill:codex`, `backfill:gemini`, `backfill:agy`, `backfill:hermes`, and
-`backfill:grok`. On every run, discovery for an engine skips source artifacts
-whose on-disk mtime is older than `cursor - 10s` before parsing or SQLite lookup.
-The 10-second safety margin covers actively changing session artifacts whose
-mtime is close to wall-clock.
+An ordinary backfill reads each engine's last successful cursor with a
+ten-second overlap. An explicit `--engine` scopes the scan. A successful
+complete pass advances that engine's cursor. `--since` and `--force` bypass
+the old cursor. A date-limited scan cannot advance the general cursor.
 
-Cursor advancement rules:
+For Codex, set `CODEX_HOME` to the desired profile or use the default
+`~/.codex`. Gaal looks under both `sessions` and `archived_sessions` for
+plain and Zstandard rollouts. Checkpoints identify the physical source
+and the last complete record. Large append-only sources can reuse a
+verified prefix at a task boundary. Ambiguous changes need a full parse.
+A corrupt replacement cannot silently replace previous evidence with an
+empty snapshot. Inspect errors and retry after the writer or archive settles.
 
-- A cursor advances only when that engine's pass completes successfully.
-- If one engine stalls, its cursor stays put and the next run retries the missed window. Other engines still advance independently.
-- First run (no cursor) and DB wipes fall through to a full scan — the cursor is absent, so no mtime gate applies.
-- `--engine`, `--since`, and `--force` are all additive on top of the mtime gate. `--engine claude` only advances the Claude cursor. `--since` narrows further. `--force` re-indexes already-known rows but still honors the mtime gate for discovery.
+`--engine codex` returns a failure status on incomplete work. Always check
+the JSON error count on mixed-engine scans. Dry-run previews discovery and
+checkpoint eligibility. It cannot certify every compressed record.
 
 ### Agy discovery behavior
 
@@ -68,18 +70,28 @@ primary visible event source and `chat_history.jsonl` is fallback. Grok is part
 of the default unfiltered pass. Use `--engine grok` only for a Grok-scoped
 diagnostic, repair, or test run.
 
-### Troubleshooting: stuck cursor
-
-If a backfill cursor ever gets stuck (e.g., an engine that keeps failing partway through and you want to force it to re-evaluate everything), delete the cursor rows and rerun:
+### Recover a historical gap
 
 ```bash
-sqlite3 ~/.gaal/index.db "DELETE FROM meta WHERE key LIKE 'backfill:%'"
-gaal index backfill
+gaal index status
+gaal index backfill --engine codex --force --dry-run
 ```
 
-This clears the per-engine cursors without touching indexed sessions or facts. The next run performs a full-scan baseline and rewrites the cursors on success.
+Follow the [upgrade guide](../codex-upgrade.md) before removing `--dry-run`.
+The full Codex repair scans old timestamps, safely consolidates equivalent
+unowned legacy duplicates and preserves unresolvable rows for review.
+Interrupted Codex repairs retain retry state. Resume a paused writer with the
+same profile. Changing cursors directly in SQLite bypasses these checks.
 
 ## `index status`
+
+The Codex section reports cursor time and age, source checkpoints, pending
+retries, unresolved parents and rescan state. `search_refresh_pending` means
+the search snapshot may be behind committed facts. `orphaned_tag_assignments`
+and `orphaned_tag_session_ids` count inherited broken links without changing
+them. `handoff_coverage` reports current, stale, unknown and absent summaries
+for all sessions and recent leads. A completed backfill does not generate
+handoffs.
 
 Usage:
 
@@ -134,6 +146,11 @@ Output:
 - JSON summary with `session_id` and `facts`
 
 ## `index prune`
+
+Pruning removes indexed facts, leaving original rollouts intact. Codex
+remembers the cutoff across ordinary appends and reports partial coverage as
+unknown. An explicit `index reindex` or forced repair can restore those facts
+from source. Review past retention choices before either command.
 
 Usage:
 

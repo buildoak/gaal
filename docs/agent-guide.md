@@ -26,6 +26,14 @@ Use this table first. It is the fastest way to choose the correct command.
 
 The primary consumers of `gaal` are agents, not humans. Prefer machine-readable JSON unless a human explicitly asks for a table or card view.
 
+For Codex continuity, recover the decision before relying on a summary.
+Use `gaal recall TOPIC --strict --format summary` for a matching handoff,
+`gaal search TOPIC --field prompts` for direct prompt evidence and
+`gaal inspect ID --turns --commands` for execution evidence. Check
+`index status` when evidence seems missing and preview any historical repair
+with `gaal index backfill --engine codex --force --dry-run`. See the
+[upgrade guide](codex-upgrade.md).
+
 `gaal` supports six engines: Claude Code (JSONL), Codex (JSONL), Gemini
 (single JSON), Antigravity CLI / `agy` (JSONL), Hermes Agent (SQLite), and
 Grok Build (multi-file session directories). All six are indexed into the same

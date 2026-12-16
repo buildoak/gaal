@@ -4,6 +4,11 @@ Purpose: render source-backed historical activity slices across sessions for a t
 
 `activity` is not live process monitoring. It reads indexed session candidates, parses their raw source traces, and renders transcript-shaped markdown for events proven to overlap the requested window.
 
+Codex activity reads plain or compressed sources and checks the recorded
+thread identity. A time-bounded activity slice does not bound the input to
+`create-handoff`, which summarizes the whole source. See the
+[handoff input guard](handoff.md) for workflows limited to a date range.
+
 ## Usage
 
 ```bash

@@ -15,6 +15,8 @@ That command is designed for agentic installation. It points the installing
 agent at the latest bundled skill/reference material and the first-launch
 commands before any local traces are indexed.
 
+For an existing Codex corpus, follow the [historical repair and rollback guide](codex-upgrade.md) before changing a running installation.
+
 For existing installs, refresh the binary first, then run onboarding again so
 the agent sees the latest skill/update contract:
 
@@ -109,6 +111,7 @@ After this completes, the database and full-text index under `~/.gaal/` are read
 ~/.gaal/
   index.db
   tantivy/
+  tantivy-v2/    # upgraded legacy installations
   config.toml
   prompts/
     handoff.md
@@ -121,7 +124,7 @@ After this completes, the database and full-text index under `~/.gaal/` are read
 What each part is for:
 
 - `index.db`: SQLite store for indexed session metadata, facts, tags, and handoffs
-- `tantivy/`: full-text search index used by `gaal search`
+- New profiles use `tantivy/`. Upgrading a legacy search index publishes a sibling `tantivy-v2/` after commit.
 - `config.toml`: runtime configuration
 - `prompts/handoff.md`: extraction prompt used for handoff generation
 - `data/{engine}/sessions/YYYY/MM/DD/<id>.md`: rendered transcript markdown
@@ -173,7 +176,7 @@ These are the practical defaults in `~/.gaal/config.toml`:
 | Key | Default |
 |-----|---------|
 | `llm.default_engine` | `codex` |
-| `llm.default_model` | `gpt-5.4-mini` |
+| `llm.default_model` | `gpt-6-luna` |
 | `llm.timeout_secs` | `120` |
 | `handoff.prompt` | `prompts/handoff.md` |
 | `handoff.format` | `markdown` |

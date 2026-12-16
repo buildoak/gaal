@@ -12,7 +12,8 @@ gaal inspect [OPTIONS] [ID]
 
 - `--files [read|write|all]`: include file operations; bare `--files` defaults to `all`
 - `--errors`: include errors and non-zero exits only
-- `--commands`: include shell command entries
+- `--commands` includes command entries, with optional native `execution` metadata.
+- `--turns` selects a distinct native Codex turn report. Add `--commands` for the corresponding execution list. Use other detail views separately.
 - `--git`: include git operations
 - `-F`, `--full`: include all arrays and fields
 - `--tokens`: include token breakdown
@@ -35,6 +36,25 @@ Human:
 
 - Card view with engine, model, duration, cwd, files, ops, and token notes.
 - Coordinators include a subagent table.
+
+### Codex evidence
+
+```bash
+gaal inspect <session-id> --turns --commands
+```
+
+Use the full Codex thread UUID when available. The short Codex ID normally
+uses its last eight characters. Turn reports show `thread_id`, indexed turns
+and source coverage. Check for `current`, `stale`, `unknown`,
+`source_unavailable` or `unsupported`. A pruned or incomplete snapshot
+cannot establish full coverage. Older records may lack native IDs or effort.
+
+For modern commands, join `execution.turn_id` to its turn. The execution
+contains its own ID, thread, model, effort, working directory, status and
+duration when available. A JavaScript wrapper can run many commands.
+Tool counts and command counts measure different things. Missing `success`
+means the outcome is unknown. Standard output is excluded from the new
+command records. Treat command text as private even after best-effort masking.
 
 ## Real Example
 
@@ -81,6 +101,11 @@ gaal transcript [OPTIONS] [ID]
 
 - Default mode resolves or renders the transcript file and returns path metadata.
 - `--stdout` prints the markdown body.
+- Plain and compressed Codex rollouts share one reader. A moved source is
+  recovered by exact identity. Conflicting native IDs stop rendering.
+- Gaal's private Markdown cache uses a `.md.source.json` companion to check
+  source and renderer versions. External Markdown exports contain only the
+  rendered document.
 - The positional value accepts a full ID, unique prefix, registered alias, or
   `latest`.
 

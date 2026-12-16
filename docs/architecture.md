@@ -119,7 +119,7 @@ Supported source roots and formats:
 | Engine | Discovery source | Indexed shape |
 |--------|------------------|---------------|
 | Claude Code | `~/.claude/projects/<project>/*.jsonl` | Parent JSONL sessions plus linked `subagents/agent-*.jsonl` where parent traces expose Agent metadata. |
-| Codex CLI | `~/.codex/sessions/**/rollout-*.jsonl` | Rollout JSONL sessions; child sessions link to parents only when `forked_from_id` or subagent source metadata is present. |
+| Codex CLI | `$CODEX_HOME/{sessions,archived_sessions}/**/rollout-*.jsonl[.zst]` (defaults to `~/.codex`) | Rollout JSONL sessions; child sessions link to parents only when `forked_from_id` or subagent source metadata is present. |
 | Gemini CLI | `~/.gemini/tmp/*/chats/session-*.json` | Single JSON session files. |
 | Agy / Antigravity CLI | `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl`, falling back to `transcript.jsonl` | Transcript JSONL; SQLite/blob sidecars are not parsed. |
 | Hermes Agent | `HERMES_STATE_DB`, `HERMES_HOME/state.db`, or `~/.hermes/state.db` | Logical sessions from the Hermes SQLite state DB. |
@@ -212,6 +212,12 @@ Tantivy indexes facts with these main fields:
 - `ts`
 - `session_headline`
 
+The search reader uses the last published snapshot. Upgrades build a sibling
+`tantivy-v2` and publish after commit. A durable `search:pending` marker blocks
+queries during incomplete refreshes. A normal backfill can finish that work.
+Eligible timestamps and other predicates are applied before top-k retention.
+`total` counts eligible facts across all matching documents.
+
 ## Two-Source Subagent Model
 
 Subagent support is intentionally split across two sources:
@@ -249,7 +255,7 @@ XML and ordinary instructions remain user text.
 
 A `response_item/agent_message` is a task prompt only when the associated
 `inter_agent_communication_metadata.trigger_turn` is true. Reports without that
-trigger do not invent user turns. `item_completed` mirrors are not emitters.
+trigger do not invent user turns. Conversation mirrors in `item_completed` do not emit extra prompts.
 Legacy/response mirrors are paired locally by role, text, and compatible IDs,
 preserving the first record's timestamp. Same-source repeats and messages in
 distinct turns remain distinct. `task_complete` suppresses only a repeat of the
@@ -257,10 +263,20 @@ latest assistant reply in the current turn and always emits its stop signal.
 Incremental parsing scans the prefix to recover this state before emitting only
 new records; inherited fork context is excluded before updating the state.
 
-These parser changes do not repair historical index rows automatically. Existing
-rows need explicit reindexing, and previously skipped sources may need a rescan
-that accounts for the per-engine discovery cursor. See the skill troubleshooting
-reference before repairing a historical index.
+Modern `event_msg.item_completed` records also carry native command
+executions, file changes and image views. Distinct execution IDs represent
+distinct runs, even for identical command text. Reconcile mirrored command
+events, keep native statuses and attribute each command to its own turn.
+`codex_turns` holds per-turn context. `command_executions` augments facts
+with available native provenance. Tool-call totals can differ from shell
+execution counts. A wrapper can invoke multiple programs.
+
+Each accepted source has a physical checkpoint. An unchanged source can be
+skipped. Growing plain sources can replay from a verified task boundary.
+Compressed or ambiguous history uses the full reader. Generation records
+store separate evidence in `handoff_coverage`. Rebuilding indexed facts
+does not regenerate a summary. Follow the [historical repair guide](codex-upgrade.md)
+to bring older rows up to date.
 
 ## Codex Subagent Model
 
@@ -291,28 +307,16 @@ carry both a canonical `forked_from_id` field and a richer `source.subagent` blo
 }
 ```
 
-For indexing, `forked_from_id` is the canonical linkage key. It is cheap to discover from the
-file head, stable across the pipeline, and maps directly onto the session row fields
-`session_type = 'subagent'` and `parent_id = truncate_codex_id(forked_from_id)`. The
-`source.subagent` block is still useful as corroborating evidence that the session is a spawned
-Codex child and as a source of role or nickname context, but parent-child linking does not depend
-on parsing that nested object.
+The parent reference may come from `forked_from_id` or the nested spawn
+metadata. Discovery handles the active and archived source roots. Child
+history can include a copy of a parent's records. The shared ownership
+filter considers thread identity, copied-prefix markers, child creation time,
+nested metadata and task boundaries before emitting child events.
 
-Parent-child linking in the Codex backfill pipeline happens in three stages:
-
-1. Discovery scans `~/.codex/sessions` for `rollout-*.jsonl` files and reads the file head.
-   If `forked_from_id` is present, the discovered session is marked as a child candidate before
-   full parsing starts.
-2. Indexing parses the session and writes the child row immediately. `apply_codex_subagent_link()`
-   sets `session_type = 'subagent'`, stores the truncated parent ID in `parent_id`, and carries
-   `agent_role` into `subagent_type` when present.
-3. Coordinator promotion runs after session rows exist. Any Codex session whose short ID appears
-   as a `parent_id` on one or more child rows is promoted from `standalone` to `coordinator`.
-
-That ordering matters. Codex does not require the parent rollout to be processed first. A child
-can be indexed with `parent_id` already populated even if the parent row has not been seen yet.
-Promotion is a second pass over the indexed rows, so the parent becomes a coordinator once its own
-session appears in the database and its short ID matches one or more children.
+A short ID alone cannot establish parentage. The index checks the parent's
+full native identity before linking it and promoting it to coordinator.
+An unresolved link can be completed once the correct source appears,
+regardless of discovery order.
 
 This differs from Claude's Agent tool model. Claude coordinator sessions expose subagent metadata
 through parent-side `toolUseResult` blocks, where `agentId` is the durable key and the subagent
@@ -443,6 +447,7 @@ Token accounting is parser-driven and model-aware:
 ~/.gaal/
   index.db
   tantivy/
+  tantivy-v2/    # upgraded legacy installations
   config.toml
   data/
     claude/
@@ -464,3 +469,14 @@ Token accounting is parser-driven and model-aware:
       sessions/YYYY/MM/DD/<full-uuid>.md
       handoffs/YYYY/MM/DD/<full-uuid>.md
 ```
+
+### Codex handoff inputs
+
+A caller may restrict extraction to an explicit time interval. The
+[handoff reference](commands/handoff.md) documents local scope review,
+per-source exceptions and the distinction between a preview and approval.
+Bounded extraction checks the source identity, checkpoint and raw event
+times before dispatch. Mapper and reducer calls use the same captured
+transcript. A read-only leaf Codex worker takes a private prompt file via
+agent-mux. The resulting coverage describes the input snapshot. A newer
+event can still make the artifact stale during generation.

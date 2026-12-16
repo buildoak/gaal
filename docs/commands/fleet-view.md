@@ -24,6 +24,19 @@ gaal ls [OPTIONS]
 - `--skip-subagents`: hide subagent rows
 - `-H`, `--human`
 
+### Mixed Codex threads
+
+```bash
+gaal ls --engine codex --turn-model gpt-6.3-astra --effort ultra --all --since 30d
+gaal ls --engine codex --effort persistent --all --aggregate --since 30d
+```
+
+`--turn-model` and `--effort` match the **same recorded turn**. The session's
+display model can differ after a resume. Use `inspect <id> --turns` for the
+evidence. A turn without the requested metadata cannot satisfy the filter.
+Repeated tags and noise rules apply before pagination. `--all` includes
+short sessions in both row and aggregate results.
+
 ## JSON Output
 
 Default output is an envelope with:

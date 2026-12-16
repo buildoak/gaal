@@ -44,6 +44,10 @@ gaal find-salt [OPTIONS] [SALT]
 - `-H`, `--human`
 - `--engine <claude|codex|agy|grok>` — restrict the salt scan to one
   source engine
+- `--include-compressed` also scans Zstandard Codex archives. Plain traces
+  are the default for quick self-identification. Cold scans can be expensive.
+  Modern command output is scanned in the original trace without copying it
+  into command facts.
 
 ## JSON Output
 

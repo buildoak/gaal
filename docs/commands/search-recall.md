@@ -29,6 +29,19 @@ Default output is an envelope with:
 
 Each result includes `session_id`, `engine`, `turn`, `fact_type`, `subject`, `snippet`, `ts`, `score`, `session_headline`, `session_type`, and optional `parent_id`.
 
+Filters apply before the page limit. `total` counts all eligible facts, even
+when only one is shown. Ties are ordered by timestamp and fact identity for a
+fixed index. `skipped_invalid_timestamps` counts otherwise matching facts with
+unusable times. `--context` budgets snippet characters (120 plus 80 per unit).
+A pending search refresh returns exit 10 with a recovery hint. Wait for the
+current writer or finish an interrupted backfill before trusting an empty result.
+
+For exact command words include the quotes inside the query.
+
+```bash
+gaal search '"cargo test"' --field commands --since 30d --limit 3
+```
+
 ## Real Example
 
 ```bash
@@ -73,6 +86,7 @@ gaal recall [OPTIONS] [QUERY]
 - `--id <session-reference>`: direct handoff lookup (bypasses query scoring).
   Supports full IDs, unique prefixes, registered Hermes/Grok aliases, and
   `latest`. Mutually exclusive with positional QUERY.
+- `--strict` returns exit 1 on a topic miss and suppresses unrelated recent suggestions.
 - `--days-back <n>`: default `14`
 - `--limit <n>`: default `3`
 - `--format <summary|handoff|brief|full>`: default `brief`
@@ -90,7 +104,19 @@ If no query and no `--id` is passed, `recall` prints usage help and exits succes
 
 ## Real Examples
 
-### Semantic search (default)
+### Ranked handoff lookup
+
+Ranking uses handoff metadata. Inspect `match_kind` for a scored `query`,
+a `direct_id` lookup or a `recent_fallback`. A recent fallback is no evidence
+for the topic. `coverage` and `coverage_reason` describe the handoff's
+relationship to its source. A current summary can omit individual details.
+Look up the original prompt with `gaal search` if precision matters.
+
+```bash
+gaal recall "release approval" --strict --format summary
+gaal search "release approval" --field prompts --since 7d
+```
+
 
 ```bash
 $ gaal recall subagent --limit 2 -H

@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- Read current and archived Codex rollouts, including streamed Zstandard files.
+  Keep native command outcomes and per-turn model and effort evidence across
+  resumes. Exclude inherited child history and duplicate tool mirrors.
+- Preview or repair historical gaps with `index backfill --engine codex --force`.
+  Checkpoint complete input, retain prior evidence on invalid replacement,
+  retry interrupted work and flag incomplete search publication.
+- Count filtered matches before limiting search and attribution. Distinguish
+  topic misses from unrelated handoffs and report source freshness separately
+  from generation dates. Preserve the existing chunk-manifest compatibility field.
+- Render deterministic file summaries. Bound optional handoff input to
+  a workday, expose metadata for local review and refuse outdated source
+  checkpoints. Codex extractors use read-only leaf workers.
+- Keep AX dry runs free of subprocess dispatch and report writes. Exercise
+  all three layers with opt-in lightweight Codex models.
+- See [migration, verification and rollback](docs/codex-upgrade.md).
+
 ## 2026-09-21 — 0.5.1
 
 This release includes the previously unpublished 0.5.0 source changes below.
