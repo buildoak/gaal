@@ -1,5 +1,8 @@
 # gaal
 
+**Current support is limited to Codex.** Other parsers remain available for
+older archives. Their compatibility with current releases is unverified.
+
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-macOS-lightgrey)
 
@@ -17,10 +20,9 @@
 Gaal is `strace` for AI coding agents: a local CLI for traceability,
 observability, and continuity across agent sessions.
 
-It indexes local traces from Codex, Claude Code, Grok Build, Antigravity CLI
-(`agy`), Hermes Agent, and <span style="color:#6a737d">Gemini CLI</span>, then gives
-agents one precise way to list, search, inspect, attribute, resolve, render,
-recall, and optionally hand off sessions.
+Gaal indexes local Codex traces so agents can find sessions, inspect commands,
+trace decisions to their sources and prepare handoffs. See the
+[upgrade guide](docs/codex-upgrade.md) to recover missing history.
 
 Not a cloud platform. Not a daemon. Raw traces stay the evidence; Gaal builds
 the smaller token-efficient markdown views and navigation tools around them.
@@ -302,24 +304,21 @@ default; add `--stdout` when you want markdown printed to stdout.
 
 ## Supported Engines
 
-All supported engines are normalized into the same session, fact, transcript,
-tag, and handoff model. "Supported" means covered by the current parser and
-discovery surface, not a promise that upstream log formats will never change.
-The version column records the last harness version or state schema I have
-validated locally; it is not a declared minimum.
+Codex is the only supported engine. The other rows record historical parser
+coverage for users who still have those local traces. Versions identify the
+formats tested at the time.
 
 | Engine | Source | Last known working harness | Status |
 | --- | --- | --- | --- |
 | Codex | `$CODEX_HOME` or `~/.codex`, both `sessions` and `archived_sessions`, plain or Zstandard JSONL | `codex-cli 0.177.3` and `0.178.0` | Supported |
-| Claude Code | `~/.claude/projects/.../*.jsonl` | `2.1.126 (Claude Code)` | Supported |
-| Antigravity CLI (`agy`) | `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl`, falling back to `transcript.jsonl` | `agy 1.0.11` | Supported |
-| Hermes Agent | `~/.hermes/state.db` or `HERMES_STATE_DB` / `HERMES_HOME` overrides | `state.db` schema `6`; binary version not exposed | Experimental |
-| Grok Build | `${GROK_HOME:-~/.grok}/sessions/<encoded-cwd>/<uuid>/` | `grok 0.2.93` (`grok-4.5`) | Native, experimental |
-| <span style="color:#6a737d">Gemini CLI</span> | `~/.gemini/tmp/*/chats/session-*.json` | `0.36.0` | Supported, legacy-ish |
+| Claude Code | `~/.claude/projects/.../*.jsonl` | `2.1.126 (Claude Code)` | Legacy, unsupported |
+| Antigravity CLI (`agy`) | `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl`, falling back to `transcript.jsonl` | `agy 1.0.11` | Legacy, unsupported |
+| Hermes Agent | `~/.hermes/state.db` or `HERMES_STATE_DB` / `HERMES_HOME` overrides | `state.db` schema `6`; binary version not exposed | Legacy, unsupported |
+| Grok Build | `${GROK_HOME:-~/.grok}/sessions/<encoded-cwd>/<uuid>/` | `grok 0.2.93` (`grok-4.5`) | Legacy, unsupported |
+| <span style="color:#6a737d">Gemini CLI</span> | `~/.gemini/tmp/*/chats/session-*.json` | `0.36.0` | Legacy, unsupported |
 
-Agy and Grok support are native: Gaal discovers and parses their local source
-artifacts directly. Hermes support is useful but newer; it has been tested
-against one real installation shape plus sanitized fixtures.
+For a Codex-only refresh, use `gaal index backfill --engine codex`.
+An unfiltered refresh can also read legacy sources on this machine.
 
 ## Quick Start
 
@@ -406,7 +405,7 @@ Recommended, explicit scheduling:
 ```
 
 The scheduled job runs one unfiltered `gaal index backfill`, which includes
-Grok and every other supported engine by default. It does not create handoffs,
+the legacy parsers by default. It does not create handoffs,
 run recall, call agent-mux, or use an LLM backend. Do not add a second
 Grok-only scheduled job.
 
@@ -508,8 +507,8 @@ field contains the session directory because a native Grok session is a
 multi-file artifact. It does not identify Gemini JSON sessions or Hermes SQLite
 sessions.
 
-Provider caveat: real handoff execution is currently supported through
-[agent-mux](https://github.com/buildoak/agent-mux). The CLI may expose other
+Use a Codex profile in [agent-mux](https://github.com/buildoak/agent-mux)
+for supported handoff generation. The CLI may expose other
 provider selectors for planning or dry-run compatibility; trust
 `provider_supported` in `--dry-run` output before running any non-dry-run
 generation.
