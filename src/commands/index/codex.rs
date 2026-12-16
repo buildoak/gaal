@@ -12,7 +12,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    build_full_session_row, get_meta, get_session, insert_facts_batch, mark_search_pending,
+    build_full_session_row, get_meta, get_session, insert_facts_batch, mark_codex_search_pending,
     normalize_facts, set_meta, u64_to_i64, upsert_session, DiscoveredSession, Engine, GaalError,
     IndexOutcome, SessionRow,
 };
@@ -313,7 +313,7 @@ pub(super) fn index(
     // Hold the SQLite write lock only during commit. An older process must
     // never rewind the cursor if another writer finished while we parsed.
     let tx = conn.savepoint_with_name("index_codex")?;
-    mark_search_pending(&tx)?;
+    mark_codex_search_pending(&tx, id)?;
     let current = get_session(&tx, id)?;
     if let Some(row) = &current {
         super::guard_index_collision(discovered, row)?;

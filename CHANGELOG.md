@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Refresh search for small Codex changes without rebuilding unrelated sessions.
+  Preserve pending work across interruptions and overlapping writers.
+
 - Recognize verified legacy desktop setup blocks when migrating empty chats.
   Continue to reject incomplete replacements that would lose evidence.
 

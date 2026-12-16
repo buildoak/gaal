@@ -675,15 +675,62 @@ fn mark_search_pending(conn: &Connection) -> Result<(), GaalError> {
     Ok(())
 }
 
+/// Small Codex updates can replace just their own search documents. A new
+/// nonce prevents a slow publisher from clearing a later edit to the same ID.
+/// Older tokens, broad changes and unrecognized states always mean full build.
+#[derive(serde::Deserialize, Serialize)]
+struct SearchChanges {
+    nonce: String,
+    sessions: std::collections::BTreeSet<String>,
+}
+
+fn search_changes(token: &str) -> Option<SearchChanges> {
+    let changes = serde_json::from_str::<SearchChanges>(token).ok()?;
+    (!changes.sessions.is_empty() && changes.sessions.len() <= 128).then_some(changes)
+}
+
+fn mark_codex_search_pending(conn: &Connection, id: &str) -> Result<(), GaalError> {
+    // Take the writer lock before reading a pending set, even if it is empty.
+    conn.execute("UPDATE meta SET value=value WHERE key=?1", [SEARCH_PENDING])?;
+    let mut sessions = match get_meta(conn, SEARCH_PENDING)? {
+        None => std::collections::BTreeSet::new(),
+        Some(token) => match search_changes(&token) {
+            Some(changes) => changes.sessions,
+            None => return mark_search_pending(conn),
+        },
+    };
+    sessions.insert(id.to_owned());
+    if sessions.len() > 128 {
+        return mark_search_pending(conn);
+    }
+    let token = serde_json::to_string(&SearchChanges {
+        nonce: rand::random::<u128>().to_string(),
+        sessions,
+    })
+    .map_err(anyhow::Error::from)?;
+    set_meta(conn, SEARCH_PENDING, &token)?;
+    Ok(())
+}
+
 fn refresh_search(conn: &Connection) -> Result<(), GaalError> {
     let pending = get_meta(conn, SEARCH_PENDING)?;
     if pending.is_some() || search::needs_rebuild() {
-        search::build_search_index(conn)?;
+        let changes = pending.as_deref().and_then(search_changes);
+        search::publish_search_index(
+            conn,
+            pending.as_deref(),
+            changes.as_ref().map(|c| &c.sessions),
+        )?;
         if let Some(token) = pending {
             conn.execute(
                 "DELETE FROM meta WHERE key=?1 AND value=?2",
                 [SEARCH_PENDING, &token],
             )?;
+        }
+        // A later transaction may have queued changes while Tantivy was
+        // committing. Never acknowledge its work or report a clean refresh.
+        if get_meta(conn, SEARCH_PENDING)?.is_some() {
+            return Err(GaalError::SearchPending);
         }
     }
     Ok(())
@@ -1011,6 +1058,7 @@ fn index_subagents(
             if !child_facts.is_empty() {
                 insert_facts_batch(&tx, &child_facts)?;
             }
+            mark_search_pending(&tx)?;
             // P2: Auto-tag subagent_type so `gaal ls --tag gsd-heavy` works.
             if let Some(ref st) = subagent_type_for_tag {
                 if !st.is_empty() {
@@ -1581,6 +1629,28 @@ fn u64_to_i64(value: u64) -> Result<i64, GaalError> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn pending_changes_coalesce_without_overriding_a_full_rebuild() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::init_db(&conn).unwrap();
+        let pending = || get_meta(&conn, SEARCH_PENDING).unwrap().unwrap();
+        mark_codex_search_pending(&conn, "0").unwrap();
+        let initial = pending();
+        mark_codex_search_pending(&conn, "0").unwrap();
+        assert_ne!(initial, pending());
+        for n in 1..128 {
+            mark_codex_search_pending(&conn, &n.to_string()).unwrap();
+        }
+        assert_eq!(search_changes(&pending()).unwrap().sessions.len(), 128);
+        mark_codex_search_pending(&conn, "128").unwrap();
+        assert!(search_changes(&pending()).is_none());
+        mark_codex_search_pending(&conn, "0").unwrap();
+        assert!(search_changes(&pending()).is_none());
+        set_meta(&conn, SEARCH_PENDING, "interrupted").unwrap();
+        mark_codex_search_pending(&conn, "1").unwrap();
+        assert!(search_changes(&pending()).is_none());
+    }
 
     fn temp_path(name: &str) -> PathBuf {
         let unique = SystemTime::now()

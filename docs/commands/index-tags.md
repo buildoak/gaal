@@ -46,6 +46,13 @@ verified prefix at a task boundary. Ambiguous changes need a full parse.
 A corrupt replacement cannot silently replace previous evidence with an
 empty snapshot. Inspect errors and retry after the writer or archive settles.
 
+Up to 128 changed Codex sessions can be published together by replacing just
+their search documents. A missing search snapshot, broader repair, pruning or
+unknown pending marker triggers a full rebuild. If publication stops, search
+returns exit 10 until a successful refresh. A concurrent writer can also leave
+new work pending. Retry the ordinary backfill and check `index status`.
+Keep one scheduled writer per Gaal home.
+
 `--engine codex` returns a failure status on incomplete work. Always check
 the JSON error count on mixed-engine scans. Dry-run previews discovery and
 checkpoint eligibility. It cannot certify every compressed record.

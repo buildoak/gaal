@@ -196,6 +196,15 @@ pub fn run(args: SearchArgs) -> Result<(), GaalError> {
 
 /// Rebuild the Tantivy search index from all indexed facts.
 pub fn build_search_index(conn: &Connection) -> Result<(), GaalError> {
+    let token = crate::db::queries::get_meta(conn, super::index::SEARCH_PENDING)?;
+    publish_search_index(conn, token.as_deref(), None)
+}
+
+pub(super) fn publish_search_index(
+    conn: &Connection,
+    expected: Option<&str>,
+    sessions: Option<&std::collections::BTreeSet<String>>,
+) -> Result<(), GaalError> {
     let index = open_or_create_index()?;
     let schema = index.schema();
     let fields = resolve_fields(&schema)?;
@@ -203,11 +212,30 @@ pub fn build_search_index(conn: &Connection) -> Result<(), GaalError> {
     let nanos = schema.get_field("utc_nanos").map_err(map_tantivy_err)?;
     let fact_id = schema.get_field("fact_id").map_err(map_tantivy_err)?;
     let mut writer = index.writer(50_000_000).map_err(map_tantivy_err)?;
-    writer.delete_all_documents().map_err(map_tantivy_err)?;
+    // Recheck under the Tantivy writer lock. An intervening publisher may
+    // have cleared the marker or added work while we opened the index.
+    if crate::db::queries::get_meta(conn, super::index::SEARCH_PENDING)?.as_deref() != expected {
+        return Err(GaalError::SearchPending);
+    }
+    let meta = index.load_metas().map_err(map_tantivy_err)?;
+    let sessions = sessions.filter(|_| meta.payload.as_deref() == Some(SEARCH_GENERATION));
+    let (filter, parameters) = if let Some(ids) = sessions {
+        // session_id is a STRING field. Deletion and replacement share one
+        // commit, so replay after a crash cannot produce duplicates.
+        for id in ids {
+            writer.delete_term(Term::from_field_text(fields.session_id, id));
+        }
+        (
+            "WHERE f.session_id IN (SELECT value FROM json_each(?1))",
+            Some(serde_json::to_string(ids).map_err(anyhow::Error::from)?),
+        )
+    } else {
+        writer.delete_all_documents().map_err(map_tantivy_err)?;
+        ("", None)
+    };
 
-    let mut stmt = conn
-        .prepare(
-            r#"
+    let mut stmt = conn.prepare(&format!(
+        r#"
             SELECT
                 f.session_id,
                 s.engine,
@@ -221,12 +249,11 @@ pub fn build_search_index(conn: &Connection) -> Result<(), GaalError> {
             FROM facts f
             INNER JOIN sessions s ON s.id = f.session_id
             LEFT JOIN handoffs h ON h.session_id = f.session_id
+            {filter}
             ORDER BY f.id ASC
-            "#,
-        )
-        .map_err(GaalError::from)?;
-
-    let mut rows = stmt.query([]).map_err(GaalError::from)?;
+            "#
+    ))?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(parameters))?;
     while let Some(row) = rows.next().map_err(GaalError::from)? {
         let session_id: String = row.get(0).map_err(GaalError::from)?;
         let engine: String = row.get(1).map_err(GaalError::from)?;
@@ -552,17 +579,28 @@ fn print_search_human(conn: &Connection, results: &[SearchResult]) {
 fn enrich_session_metadata(conn: &Connection, results: &mut [SearchResult]) {
     // Collect unique session IDs to batch-query
     let session_ids: HashSet<String> = results.iter().map(|r| r.session_id.clone()).collect();
-    let mut metadata: std::collections::HashMap<String, (String, Option<String>)> =
-        std::collections::HashMap::new();
+    let mut metadata = std::collections::HashMap::new();
 
     for sid in &session_ids {
         if let Ok(Some(row)) = crate::db::queries::get_session(conn, sid) {
-            metadata.insert(sid.clone(), (row.session_type, row.parent_id));
+            // A handoff may have changed independently of this session's
+            // indexed facts. Always prefer its current SQLite headline.
+            let headline = conn
+                .query_row(
+                    "SELECT COALESCE((SELECT headline FROM handoffs WHERE session_id=?1),'')",
+                    [sid],
+                    |row| row.get::<_, String>(0),
+                )
+                .ok();
+            metadata.insert(sid.clone(), (row.session_type, row.parent_id, headline));
         }
     }
 
     for result in results.iter_mut() {
-        if let Some((session_type, parent_id)) = metadata.get(&result.session_id) {
+        if let Some((session_type, parent_id, headline)) = metadata.get(&result.session_id) {
+            if let Some(headline) = headline {
+                result.session_headline.clone_from(headline);
+            }
             result.session_type = session_type.clone();
             result.parent_id = parent_id.clone();
         }

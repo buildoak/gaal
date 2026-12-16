@@ -1499,3 +1499,117 @@ fn legacy_setup_migration_rejects_any_evidence_mismatch() {
         assert_eq!(normalized(&p), before, "{change}");
     }
 }
+
+fn search_prompt(p: &Profile, query: &str) -> i64 {
+    let args = [
+        "search",
+        query,
+        "--field",
+        "prompts",
+        "--since",
+        "2020-01-01",
+        "--limit",
+        "1",
+    ];
+    let out = p.run(&args);
+    if out.status.code() == Some(1) {
+        return 0;
+    }
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice::<Value>(&out.stdout).unwrap()["total"]
+        .as_i64()
+        .unwrap()
+}
+
+#[test]
+fn small_codex_refresh_replaces_only_changed_sessions_and_retries_idempotently() {
+    let p = Profile::new();
+    fs::write(p.path(ROOT), header(ROOT) + &start("earlyneedle", "astra")).unwrap();
+    fs::write(
+        p.path(CHILD),
+        header(CHILD) + &start("stableneedle", "astra"),
+    )
+    .unwrap();
+    p.backfill(&[]);
+    assert_eq!(search_prompt(&p, "earlyneedle"), 1);
+    // Any full scan would try to deserialize the unrelated row and fail.
+    p.db()
+        .execute(
+            "UPDATE facts SET detail=X'ff' WHERE session_id != ?1",
+            [SHORT],
+        )
+        .unwrap();
+    fs::write(p.path(ROOT), header(ROOT) + &start("freshneedle", "astra")).unwrap();
+    p.backfill(&[]);
+    assert_eq!(search_prompt(&p, "earlyneedle"), 0);
+    assert_eq!(search_prompt(&p, "freshneedle"), 1);
+    assert_eq!(search_prompt(&p, "stableneedle"), 1);
+    p.db().execute_batch("CREATE TRIGGER stop_publication BEFORE DELETE ON meta WHEN OLD.key='search:pending' BEGIN SELECT RAISE(ABORT,'interrupted publication'); END;").unwrap();
+    append(&p.path(ROOT), &start("thirdneedle", "astra"));
+    let out = p.run(&["index", "backfill", "--engine", "codex"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("interrupted publication"));
+    assert_eq!(p.run(&["search", "freshneedle"]).status.code(), Some(10));
+    p.db().execute("DROP TRIGGER stop_publication", []).unwrap();
+    p.backfill(&[]);
+    for word in ["stableneedle", "freshneedle", "thirdneedle"] {
+        assert_eq!(search_prompt(&p, word), 1);
+    }
+}
+
+#[test]
+fn missing_search_snapshot_forces_complete_recovery_even_for_one_change() {
+    let p = Profile::new();
+    fs::write(p.path(ROOT), header(ROOT) + &start("beforeword", "astra")).unwrap();
+    fs::write(
+        p.path(CHILD),
+        header(CHILD) + &start("stableneedle", "astra"),
+    )
+    .unwrap();
+    p.backfill(&[]);
+    fs::rename(p.0.join("gaal/tantivy"), p.0.join("lost")).unwrap();
+    fs::write(p.path(ROOT), header(ROOT) + &start("afterword", "astra")).unwrap();
+    p.backfill(&[]);
+    for word in ["stableneedle", "afterword"] {
+        assert_eq!(search_prompt(&p, word), 1);
+    }
+    assert_eq!(search_prompt(&p, "beforeword"), 0);
+}
+
+#[test]
+fn changed_pending_generation_cannot_acknowledge_an_older_publication() {
+    let p = Profile::new();
+    fs::write(p.path(ROOT), header(ROOT) + &start("oldleft", "astra")).unwrap();
+    fs::write(p.path(CHILD), header(CHILD) + &start("oldright", "astra")).unwrap();
+    p.backfill(&[]);
+    // Another refresh wins the comparison after publication but before the
+    // marker is cleared. The caller must see the remaining work.
+    p.db().execute_batch("CREATE TRIGGER keep_pending BEFORE DELETE ON meta WHEN OLD.key='search:pending'
+       BEGIN UPDATE meta SET value=json_set(value,'$.nonce','anotherwriter') WHERE key='search:pending'; SELECT RAISE(IGNORE); END;").unwrap();
+    fs::write(p.path(ROOT), header(ROOT) + &start("newleft", "astra")).unwrap();
+    fs::write(p.path(CHILD), header(CHILD) + &start("newright", "astra")).unwrap();
+    let attempt = p.run(&["index", "backfill", "--engine", "codex"]);
+    assert_eq!(attempt.status.code(), Some(10));
+    assert_eq!(
+        p.count(
+            "SELECT json_array_length(value,'$.sessions') FROM meta WHERE key='search:pending'"
+        ),
+        2
+    );
+    assert_eq!(
+        p.text("SELECT json_extract(value,'$.nonce') FROM meta WHERE key='search:pending'"),
+        "anotherwriter"
+    );
+    p.db().execute("DROP TRIGGER keep_pending", []).unwrap();
+    p.backfill(&[]);
+    for term in ["newleft", "newright"] {
+        assert_eq!(search_prompt(&p, term), 1);
+    }
+    for term in ["oldleft", "oldright"] {
+        assert_eq!(search_prompt(&p, term), 0);
+    }
+}

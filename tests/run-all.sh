@@ -134,7 +134,7 @@ run cargo build
 section "Install and scheduler gate"
 run tests/install-scheduler.sh
 
-BIN="$ROOT/target/debug/gaal"
+BIN="${CARGO_TARGET_DIR:-$ROOT/target}/debug/gaal"
 [[ -x "$BIN" ]] || fail "debug binary was not built at $BIN"
 
 section "Isolated first-run smoke"

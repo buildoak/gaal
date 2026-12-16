@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use rusqlite::{named_params, OptionalExtension};
 use serde_json::json;
 
-use crate::commands::search;
 use crate::db::open_db;
 use crate::db::queries::{add_tag, get_session, insert_facts_batch, upsert_session, SessionRow};
 use crate::error::GaalError;
@@ -306,6 +305,7 @@ pub fn run_recover_orphans(args: RecoverOrphansArgs) -> Result<(), GaalError> {
                 if !child_facts.is_empty() {
                     insert_facts_batch(&tx, &child_facts)?;
                 }
+                super::mark_search_pending(&tx)?;
                 tx.commit().map_err(GaalError::from)?;
                 Ok(())
             })();
@@ -324,7 +324,7 @@ pub fn run_recover_orphans(args: RecoverOrphansArgs) -> Result<(), GaalError> {
         }
     }
 
-    search::build_search_index(&conn)?;
+    super::refresh_search(&conn)?;
 
     let payload = json!({
         "ghosts_created": ghosts_created,
