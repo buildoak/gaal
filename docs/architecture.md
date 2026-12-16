@@ -436,7 +436,9 @@ Token accounting is parser-driven and model-aware:
 
 - Cache tokens are fully tracked as `cache_read_tokens` and `cache_creation_tokens`.
 - Peak context is the maximum of `input_tokens + cache_read_tokens + cache_creation_tokens` across all counted turns.
-- Model-aware cost estimation uses per-model pricing instead of one flat rate.
+- Codex token counts remain available when no dollar estimate is supportable.
+  A session can change model and the trace lacks account billing terms.
+  Other engines retain their existing model-based estimates.
 - Tool counting includes Claude, Codex, Gemini, Agy, Hermes, and Grok tool uses.
 - Usage deduplication differs by engine: Claude uses `dedup_key`, while Codex uses cumulative `total_tokens`.
 - Error deduplication uses `tool:{tool_use_id}` when available, otherwise `ts:{timestamp}|exit:{code}`.

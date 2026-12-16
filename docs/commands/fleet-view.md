@@ -37,6 +37,9 @@ evidence. A turn without the requested metadata cannot satisfy the filter.
 Repeated tags and noise rules apply before pagination. `--all` includes
 short sessions in both row and aggregate results.
 
+An aggregate containing any Codex session has `estimated_cost_usd: null`.
+A partial cost would understate the total. See [usage fields](../formats.md#codex-usage).
+
 ## JSON Output
 
 Default output is an envelope with:

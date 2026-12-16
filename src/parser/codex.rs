@@ -295,39 +295,9 @@ pub(crate) fn parse_checked_snapshot(
                             continue;
                         }
 
-                        let raw_input =
-                            as_i64(record.pointer("/payload/info/last_token_usage/input_tokens"));
-                        // Codex uses `cached_input_tokens` (input_tokens includes cached).
-                        // Take max of both field names for robustness.
-                        let cached = std::cmp::max(
-                            as_i64(
-                                record
-                                    .pointer("/payload/info/last_token_usage/cached_input_tokens"),
-                            ),
-                            as_i64(
-                                record.pointer(
-                                    "/payload/info/last_token_usage/cache_read_input_tokens",
-                                ),
-                            ),
-                        );
-                        let reasoning = as_i64(
-                            record
-                                .pointer("/payload/info/last_token_usage/reasoning_output_tokens"),
-                        );
-
                         events.push(SessionEvent {
                             timestamp: ts.clone(),
-                            kind: EventKind::Usage {
-                                // Subtract cached from raw to avoid double-counting.
-                                input_tokens: (raw_input - cached).max(0),
-                                output_tokens: as_i64(
-                                    record.pointer("/payload/info/last_token_usage/output_tokens"),
-                                ),
-                                cache_read_input_tokens: cached,
-                                cache_creation_input_tokens: 0,
-                                reasoning_tokens: reasoning,
-                                dedup_key,
-                            },
+                            kind: usage_event(&payload["info"]["last_token_usage"], dedup_key),
                         });
                     }
                     _ => {}
@@ -1081,29 +1051,34 @@ fn codex_tool_result_content(value: Option<&Value>) -> Option<String> {
     }
 }
 
-fn extract_response_item_usage_event(record: &Value) -> Option<EventKind> {
-    let usage = record.pointer("/payload/usage")?;
-    if usage.is_null() {
-        return None;
-    }
-    let raw_input = as_i64(usage.get("input_tokens"));
-    let cached = std::cmp::max(
-        as_i64(usage.get("cached_input_tokens")),
-        as_i64(usage.get("cache_read_input_tokens")),
-    );
-    let reasoning = as_i64(usage.get("reasoning_output_tokens"));
-    Some(EventKind::Usage {
-        input_tokens: (raw_input - cached).max(0),
+/// Codex includes cache reads and writes inside input_tokens. Gaal adds
+/// the three input buckets to compute context, so they must be disjoint.
+/// Reasoning is a breakdown of output and never adds to the output count.
+fn usage_event(usage: &Value, dedup_key: Option<String>) -> EventKind {
+    let raw = as_i64(usage.get("input_tokens")).max(0);
+    let read = as_i64(usage.get("cached_input_tokens"))
+        .max(as_i64(usage.get("cache_read_input_tokens")))
+        .max(0);
+    let uncached = raw.saturating_sub(read).max(0);
+    let write = as_i64(usage.get("cache_write_input_tokens")).clamp(0, uncached);
+    EventKind::Usage {
+        input_tokens: uncached - write,
         output_tokens: as_i64(usage.get("output_tokens")),
-        cache_read_input_tokens: cached,
-        cache_creation_input_tokens: 0,
-        reasoning_tokens: reasoning,
-        dedup_key: record
-            .pointer("/payload/id")
-            .or_else(|| record.pointer("/payload/call_id"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
-    })
+        cache_read_input_tokens: read,
+        cache_creation_input_tokens: write,
+        reasoning_tokens: as_i64(usage.get("reasoning_output_tokens")),
+        dedup_key,
+    }
+}
+
+fn extract_response_item_usage_event(record: &Value) -> Option<EventKind> {
+    let usage = record.pointer("/payload/usage").filter(|v| !v.is_null())?;
+    let dedup_key = record
+        .pointer("/payload/id")
+        .or_else(|| record.pointer("/payload/call_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some(usage_event(usage, dedup_key))
 }
 
 fn extract_tool_name(record: &Value, payload_type: &str) -> String {

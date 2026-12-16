@@ -18,6 +18,10 @@
   checkpoints. Codex extractors use read-only leaf workers.
 - Keep AX dry runs free of subprocess dispatch and report writes. Exercise
   all three layers with opt-in lightweight Codex models.
+- Separate Codex cache writes from uncached input. **Compatibility change**
+  for JSON readers and Rust consumers. `estimated_cost_usd` is nullable
+  (`Option<f64>`) for Codex and aggregates containing Codex. The session
+  cost helper also returns an option. See [usage details](docs/formats.md#codex-usage).
 - See [migration, verification and rollback](docs/codex-upgrade.md).
 
 ## 2026-09-21 — 0.5.1

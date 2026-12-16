@@ -54,6 +54,12 @@ unrelated engines and pruned cutoffs. An unfinished force pass retains its
 repair intent. Rerun the same scoped command after resolving a failed source.
 A pending search refresh blocks search with exit 10 until publication finishes.
 
+## Consumer compatibility
+
+Check any downstream reader of `inspect --tokens` and `ls --aggregate`.
+[Codex estimates](formats.md#codex-usage) use JSON null for unknown cost.
+Cache writes now occupy their own input bucket.
+
 ## Acceptance
 
 - Require successful exit, zero errors, no pending search refresh and no

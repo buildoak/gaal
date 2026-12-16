@@ -72,6 +72,27 @@ when recorded. A legacy command can lack that object. Review
 [coverage states and examples](commands/drill-down.md) before concluding
 that a command never ran.
 
+### Codex usage
+
+The [Codex Responses adapter](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/codex-api/src/sse/responses.rs#L922-L949)
+includes cache reads and writes within input. Gaal splits that input into
+three buckets. For 100 input tokens with 40 reads and 60 writes,
+`inspect --tokens` reports `input_total=0`, `cache_read_input_tokens=40`
+and `cache_creation_input_tokens=60`. The context size for that event
+is 100. Missing write counts default to zero. Reasoning is a component
+of output. Do not add it to the output a second time.
+
+For saved rollout events, Gaal sums distinct `last_token_usage` observations
+using cumulative totals to identify repeated reports. A raw final counter
+can include inherited or reset history. The separate `codex exec --json`
+stream has a different contract.
+
+Codex sessions and aggregates containing them serialize `estimated_cost_usd`
+as JSON null. This includes sessions with older model labels. A session
+can switch models, and a trace alone cannot establish the account's billing
+terms. Treat null as unavailable. Other engines retain their existing
+estimates when queried separately.
+
 ## Exit Code Reference
 
 | Code | Meaning | Agent response |

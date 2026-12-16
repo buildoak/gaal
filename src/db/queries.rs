@@ -213,7 +213,7 @@ pub struct AggregateResult {
     pub sessions: i64,
     pub total_input_tokens: i64,
     pub total_output_tokens: i64,
-    pub estimated_cost_usd: f64,
+    pub estimated_cost_usd: Option<f64>,
     pub by_engine: HashMap<String, i64>,
 }
 
@@ -1841,12 +1841,10 @@ pub fn get_aggregate(conn: &Connection, filter: &ListFilter) -> Result<Aggregate
     let mut by_engine: HashMap<String, i64> = HashMap::new();
     let mut total_input_tokens = 0_i64;
     let mut total_output_tokens = 0_i64;
-    let mut total_cost = 0.0_f64;
 
     for session in &sessions {
         total_input_tokens += session.total_input_tokens;
         total_output_tokens += session.total_output_tokens;
-        total_cost += estimate_session_cost(session);
         *by_engine.entry(session.engine.clone()).or_insert(0) += 1;
     }
 
@@ -1854,7 +1852,7 @@ pub fn get_aggregate(conn: &Connection, filter: &ListFilter) -> Result<Aggregate
         sessions: sessions.len() as i64,
         total_input_tokens,
         total_output_tokens,
-        estimated_cost_usd: (total_cost * 100.0).round() / 100.0,
+        estimated_cost_usd: estimate_total_cost(&sessions),
         by_engine,
     })
 }
@@ -1913,9 +1911,22 @@ fn cost_rates(model: &str) -> (f64, f64, f64, f64) {
     }
 }
 
-/// Estimate cost for a single session using model-aware rates.
-/// Reasoning tokens are charged at the output rate.
-pub fn estimate_session_cost(row: &SessionRow) -> f64 {
+/// A partial sum of quoted sessions would understate a mixed selection.
+pub(crate) fn estimate_total_cost(sessions: &[SessionRow]) -> Option<f64> {
+    let total: f64 = sessions
+        .iter()
+        .map(estimate_session_cost)
+        .sum::<Option<_>>()?;
+    Some((total * 100.0).round() / 100.0)
+}
+
+/// Legacy estimates apply only to other engines. Codex rollouts do not
+/// establish what was billed, can switch models, and report reasoning as
+/// part of output. Never substitute another engine's rates.
+pub fn estimate_session_cost(row: &SessionRow) -> Option<f64> {
+    if row.engine == "codex" {
+        return None;
+    }
     let model = row.model.as_deref().unwrap_or("sonnet");
     let (rate_in, rate_out, rate_cr, rate_cw) = cost_rates(model);
     let mtok = 1_000_000.0_f64;
@@ -1924,7 +1935,7 @@ pub fn estimate_session_cost(row: &SessionRow) -> f64 {
         + (row.cache_read_tokens as f64 / mtok) * rate_cr
         + (row.cache_creation_tokens as f64 / mtok) * rate_cw
         + (row.reasoning_tokens as f64 / mtok) * rate_out;
-    (cost * 100.0).round() / 100.0
+    Some((cost * 100.0).round() / 100.0)
 }
 
 fn to_json_object<T: Serialize>(value: &T) -> Result<JsonMap<String, Value>, GaalError> {

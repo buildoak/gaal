@@ -123,7 +123,7 @@ struct AggregateJson {
     sessions: i64,
     total_input_tokens: i64,
     total_output_tokens: i64,
-    estimated_cost_usd: f64,
+    estimated_cost_usd: Option<f64>,
     by_engine: HashMap<String, i64>,
 }
 
@@ -289,7 +289,7 @@ fn build_precise_aggregate(
         sessions: rows.len() as i64,
         total_input_tokens,
         total_output_tokens,
-        estimated_cost_usd: estimate_cost_usd_for_rows(&rows),
+        estimated_cost_usd: queries::estimate_total_cost(&rows),
         by_engine,
     })
 }
@@ -645,11 +645,6 @@ fn u64_to_i64_saturating(value: u64) -> i64 {
     } else {
         value as i64
     }
-}
-
-fn estimate_cost_usd_for_rows(rows: &[SessionRow]) -> f64 {
-    let total: f64 = rows.iter().map(queries::estimate_session_cost).sum();
-    (total * 100.0).round() / 100.0
 }
 
 /// Truncate cwd to show only the last path component (no slashes)

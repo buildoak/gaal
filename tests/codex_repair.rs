@@ -1303,3 +1303,129 @@ fn codex_tag_repair_is_atomic_on_database_failure() {
     assert_eq!(p.cli(&["index", "repair-codex-tags"]), plan);
     assert_eq!(p.count("SELECT count(*) FROM pragma_foreign_key_check"), 4);
 }
+
+#[test]
+fn codex_usage_separates_cache_writes_across_replay_without_inflating_context() {
+    let p = Profile::new();
+    // Codex 0.178.0 responses.rs parses_cache_write_token_usage.
+    let usage = json!({"input_tokens":100,"cached_input_tokens":40,
+        "cache_write_input_tokens":60,"output_tokens":10,
+        "reasoning_output_tokens":5,"total_tokens":110});
+    let event = record(
+        "event_msg",
+        json!({"type":"token_count","info":{
+            "total_token_usage":usage,"last_token_usage":usage
+        }}),
+    );
+    let path = p.path(ROOT);
+    fs::write(
+        &path,
+        header(ROOT) + &start("first", "gpt-6.3-astra") + &event + &completion("first"),
+    )
+    .unwrap();
+    p.backfill(&[]);
+    let first = p.cli(&["inspect", ROOT, "--tokens"]);
+    let b = &first["token_breakdown"];
+    assert_eq!(b["cache_creation_input_tokens"], 60);
+    assert_eq!(b["cache_read_input_tokens"], 40);
+    assert_eq!(b["input_total"], 0);
+    assert_eq!(b["peak_context"], 100);
+    assert_eq!(b["output_total"], 10);
+    assert_eq!(b["reasoning_tokens"], 5);
+    // A repeated cumulative total may arrive after the resume boundary.
+    let second = record(
+        "event_msg",
+        json!({"type":"token_count","info":{
+            "total_token_usage":{"total_tokens":220},
+            "last_token_usage":{"input_tokens":100,"cached_input_tokens":30,
+                "cache_write_input_tokens":20,"output_tokens":10}
+        }}),
+    );
+    append(
+        &path,
+        &(start("second", "gpt-6.2-sol") + &event + &second + &completion("second")),
+    );
+    p.backfill(&[]);
+    let full = p.cli(&["inspect", ROOT, "--tokens"]);
+    let b = &full["token_breakdown"];
+    assert_eq!(b["input_total"], 50);
+    assert_eq!(b["cache_read_input_tokens"], 70);
+    assert_eq!(b["cache_creation_input_tokens"], 80);
+    assert_eq!(b["output_total"], 20);
+    assert_eq!(b["peak_context"], 100);
+    let before = normalized(&p);
+    p.backfill(&["--force"]);
+    assert_eq!(before, normalized(&p));
+}
+
+#[test]
+fn codex_usage_supports_response_items_without_double_counting_invalid_cache_detail() {
+    let p = Profile::new();
+    let item = record(
+        "response_item",
+        json!({"type":"message","id":"test-response","role":"assistant","content":[{"type":"output_text","text":"ok"}],
+       "usage":{"input_tokens":32,"cache_read_input_tokens":7,"cache_write_input_tokens":30,"output_tokens":4}}),
+    );
+    fs::write(
+        p.path(ROOT),
+        header(ROOT) + &start("r", "astra") + &item + &item,
+    )
+    .unwrap();
+    p.backfill(&[]);
+    let full = p.cli(&["inspect", ROOT, "--tokens"]);
+    let b = &full["token_breakdown"];
+    assert_eq!(b["cache_creation_input_tokens"], 25);
+    assert_eq!(b["cache_read_input_tokens"], 7);
+    assert_eq!(b["input_total"], 0);
+    assert_eq!(b["peak_context"], 32);
+    assert_eq!(b["output_total"], 4);
+}
+
+#[test]
+fn codex_usage_does_not_quote_another_engines_price() {
+    let p = Profile::new();
+    fs::write(p.path(ROOT), plain()).unwrap();
+    p.backfill(&[]);
+    let tokens = p.cli(&["inspect", ROOT, "--tokens"]);
+    assert_eq!(
+        tokens["token_breakdown"].get("estimated_cost_usd"),
+        Some(&Value::Null)
+    );
+    let human = p.run(&["inspect", ROOT, "--tokens", "-H"]);
+    assert!(human.status.success());
+    assert!(String::from_utf8_lossy(&human.stdout).contains("cost=unavailable"));
+    for params in [
+        vec!["ls", "--since", "2020-01-01", "--aggregate", "--all"],
+        vec![
+            "ls",
+            "--since",
+            "2020-01-01",
+            "--aggregate",
+            "--engine",
+            "codex",
+            "--all",
+            "--turn-model",
+            "astra",
+        ],
+    ] {
+        let rollup = p.cli(&params);
+        assert_eq!(rollup["sessions"], 1);
+        assert_eq!(rollup.get("estimated_cost_usd"), Some(&Value::Null));
+        assert_eq!(rollup["total_input_tokens"], 7);
+    }
+
+    // A partial estimate must not look like the total for a mixed fleet.
+    p.db()
+        .execute_batch(
+            "INSERT INTO sessions(id,engine,model,started_at,jsonl_path,total_input_tokens)
+         VALUES('other','claude','sonnet','2026-07-01T10:00:00Z','isolated',1000000)",
+        )
+        .unwrap();
+    let args = ["ls", "--since", "2020-01-01", "--aggregate", "--all"];
+    let mixed = p.cli(&args);
+    assert_eq!(mixed["sessions"], 2);
+    assert_eq!(mixed.get("estimated_cost_usd"), Some(&Value::Null));
+    let other = p.cli(&[args.as_slice(), &["--engine", "claude"]].concat());
+    assert_eq!(other["sessions"], 1);
+    assert!(other["estimated_cost_usd"].is_number());
+}

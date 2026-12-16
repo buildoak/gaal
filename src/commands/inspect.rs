@@ -98,7 +98,7 @@ struct TokenBreakdown {
     peak_context: u64,
     peak_context_note: &'static str,
     reasoning_tokens: i64,
-    estimated_cost_usd: f64,
+    estimated_cost_usd: Option<f64>,
     turns: u32,
     avg_input_per_turn: u64,
     avg_output_per_turn: u64,
@@ -417,7 +417,7 @@ fn build_inspect_data(
             };
         Some(TokenBreakdown {
             input_total: record.tokens.input,
-            input_total_note: "non-cached input tokens summed across the whole session",
+            input_total_note: "session input excluding cache reads and writes",
             output_total: record.tokens.output,
             cache_read_input_tokens: cache_read,
             cache_creation_input_tokens: cache_creation,
@@ -1216,11 +1216,13 @@ fn print_human(records: &[InspectData], args: &InspectArgs) {
         if args.tokens {
             if let Some(tokens) = &data.token_breakdown {
                 println!(
-                    "Token breakdown: turns={} avg_in/turn={} avg_out/turn={} cost=${:.2}",
+                    "Token breakdown: turns={} avg_in/turn={} avg_out/turn={} cost={}",
                     tokens.turns,
                     tokens.avg_input_per_turn,
                     tokens.avg_output_per_turn,
-                    tokens.estimated_cost_usd,
+                    tokens
+                        .estimated_cost_usd
+                        .map_or_else(|| "unavailable".to_owned(), |value| format!("${value:.2}"),),
                 );
                 println!(
                     "  Input total: {} ({})",
