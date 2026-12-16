@@ -1,0 +1,3 @@
+{"type":"last-prompt","sessionId":"ca11ab19-0000-4000-8000-000000000001"}
+{"type":"assistant","sessionId":"ca11ab19-0000-4000-8000-000000000001","version":"2.1.199","isApiErrorMessage":true,"apiErrorStatus":400,"timestamp":"2026-12-16T10:12:34.000Z","cwd":"/project","message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"API Error: 400 fixture_rejection"}]}}
+{"type":"last-prompt","sessionId":"ca11ab19-0000-4000-8000-000000000001","lastPrompt":"TEST_REJECT"}

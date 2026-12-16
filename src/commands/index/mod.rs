@@ -34,13 +34,11 @@ use crate::db::queries::{
 };
 use crate::discovery::{discover_sessions_with_cutoff, DiscoveredSession};
 use crate::error::GaalError;
-use crate::model::Fact;
+use crate::model::{Fact, FactType};
 use crate::output::human::print_table;
 use crate::output::json::print_json;
 use crate::parser::types::Engine;
-use crate::parser::{
-    parse_discovered_session, parse_session, parse_session_incremental, ParsedSession,
-};
+use crate::parser::{parse_discovered_session, parse_session, ParsedSession};
 use crate::subagent::engine::get_subagent_summaries;
 
 /// Safety margin when computing the mtime cutoff for incremental discovery.
@@ -786,64 +784,29 @@ fn index_with_intent(
         return codex::index(conn, discovered, existing.as_ref(), force_full, intent);
     }
     let file_size_i64 = u64_to_i64(discovered.file_size)?;
-    let should_incremental = discovered.engine == Engine::Claude
-        && !force_full
-        && existing.as_ref().is_some_and(|row| {
-            row.last_indexed_offset >= 0 && row.last_indexed_offset < file_size_i64
-        });
-    if should_incremental {
-        let existing_row = existing.ok_or_else(|| {
-            GaalError::Internal("missing existing row for incremental parse".to_string())
-        })?;
-        let offset = u64::try_from(existing_row.last_indexed_offset).map_err(|_| {
-            GaalError::Internal("negative last_indexed_offset for incremental parse".to_string())
-        })?;
-        let (parsed_delta, new_offset) =
-            parse_session_incremental(&discovered.path, offset).map_err(GaalError::from)?;
-        let merged_row = build_incremental_session_row(
-            &existing_row,
-            &parsed_delta,
-            &discovered.path,
-            new_offset,
-        )?;
-        let normalized_facts = normalize_facts(parsed_delta.facts, &existing_row.id);
-
-        // Wrap upsert + facts + links in a single savepoint to reduce lock
-        // acquisition cycles under parallel load.  Savepoints nest safely,
-        // unlike unchecked_transaction() which crashes with "nested transaction"
-        // when init_db leaves a phantom transaction open (I16/I17).
-        let tx = conn
-            .savepoint_with_name("index_session")
-            .map_err(GaalError::from)?;
-        upsert_session(&tx, &merged_row)?;
-        if !normalized_facts.is_empty() {
-            insert_facts_batch(&tx, &normalized_facts)?;
-        }
-        mark_search_pending(&tx)?;
-        tx.commit().map_err(GaalError::from)?;
-        if discovered.engine == Engine::Claude {
-            let parent_id = merged_row.id.clone();
-            match index_subagents(conn, &discovered.path, &parent_id) {
-                Ok(count) => {
-                    if count > 0 {
-                        eprintln!("  -> indexed {} subagents", count);
-                    }
-                }
-                Err(err) => {
-                    eprintln!("  -> subagent indexing warning: {}", err);
-                }
-            }
-        }
-        return Ok(IndexOutcome::Indexed);
-    }
-
+    // Claude can resume after an index pass, even between a tool request
+    // and its result. Replay changed files to preserve turn numbers, pending
+    // calls and message-level usage deduplication. index_plan skips unchanged files.
     let parsed = parse_discovered_session(discovered).map_err(GaalError::from)?;
 
     // Skip noise-only sessions (0 conversation turns, e.g. file-history-snapshot only).
     // Hermes cron/session-meta rows can be useful even without a user turn.
     let hermes_has_summary_or_tools = discovered.engine == Engine::Hermes
         && (parsed.session_summary.is_some() || parsed.total_tools > 0);
-    if parsed.total_turns == 0 && !hermes_has_summary_or_tools {
+    // Claude and Grok may save a failed request without a visible prompt.
+    // Grok can also record a usage ledger alone. Never invent a user turn.
+    let has_error = matches!(discovered.engine, Engine::Claude | Engine::Grok)
+        && parsed
+            .facts
+            .iter()
+            .any(|fact| matches!(fact.fact_type, FactType::Error));
+    let grok_has_usage = discovered.engine == Engine::Grok
+        && (parsed.total_input_tokens > 0
+            || parsed.total_output_tokens > 0
+            || parsed.cache_read_tokens > 0
+            || parsed.cache_creation_tokens > 0
+            || parsed.reasoning_tokens > 0);
+    if parsed.total_turns == 0 && !hermes_has_summary_or_tools && !has_error && !grok_has_usage {
         if let Some(row) = existing.as_ref() {
             // Prune stale zero-turn sessions from the DB on re-index.
             if row.total_turns == 0 {
@@ -861,6 +824,10 @@ fn index_with_intent(
     session_row.id = target_id.to_string();
     if let Some(row) = existing.as_ref() {
         session_row.session_type = row.session_type.clone();
+        if discovered.engine == Engine::Claude {
+            session_row.parent_id.clone_from(&row.parent_id);
+            session_row.subagent_type.clone_from(&row.subagent_type);
+        }
     }
     apply_hermes_lineage(&mut session_row, discovered);
     let facts = normalize_facts(parsed.facts, target_id);
@@ -1305,58 +1272,6 @@ fn build_full_session_row(
         subagent_type: None, // standalone sessions don't have a subagent_type
         gemini_summary: parsed.session_summary.clone(),
     }
-}
-
-fn build_incremental_session_row(
-    existing: &SessionRow,
-    parsed_delta: &ParsedSession,
-    path: &Path,
-    new_offset: u64,
-) -> Result<SessionRow, GaalError> {
-    Ok(SessionRow {
-        id: existing.id.clone(),
-        engine: existing.engine.clone(),
-        model: parsed_delta
-            .meta
-            .model
-            .clone()
-            .or_else(|| existing.model.clone()),
-        cwd: parsed_delta
-            .meta
-            .cwd
-            .clone()
-            .or_else(|| existing.cwd.clone()),
-        started_at: existing.started_at.clone(),
-        ended_at: parsed_delta
-            .ended_at
-            .clone()
-            .or_else(|| existing.ended_at.clone()),
-        exit_signal: parsed_delta
-            .exit_signal
-            .clone()
-            .or_else(|| existing.exit_signal.clone()),
-        last_event_at: parsed_delta
-            .last_event_at
-            .clone()
-            .or_else(|| existing.last_event_at.clone()),
-        parent_id: existing.parent_id.clone(),
-        session_type: existing.session_type.clone(),
-        jsonl_path: path.to_string_lossy().to_string(),
-        total_input_tokens: existing.total_input_tokens + parsed_delta.total_input_tokens,
-        total_output_tokens: existing.total_output_tokens + parsed_delta.total_output_tokens,
-        cache_read_tokens: existing.cache_read_tokens + parsed_delta.cache_read_tokens,
-        cache_creation_tokens: existing.cache_creation_tokens + parsed_delta.cache_creation_tokens,
-        reasoning_tokens: existing.reasoning_tokens + parsed_delta.reasoning_tokens,
-        total_tools: existing.total_tools + i64::from(parsed_delta.total_tools),
-        total_turns: existing.total_turns + i64::from(parsed_delta.total_turns),
-        peak_context: existing.peak_context.max(parsed_delta.peak_context),
-        last_indexed_offset: u64_to_i64(new_offset)?,
-        subagent_type: existing.subagent_type.clone(),
-        gemini_summary: parsed_delta
-            .session_summary
-            .clone()
-            .or_else(|| existing.gemini_summary.clone()),
-    })
 }
 
 fn apply_hermes_lineage(session_row: &mut SessionRow, discovered: &DiscoveredSession) {

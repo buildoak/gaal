@@ -317,7 +317,9 @@ fn extract_agy_session_id_from_content(path: &Path) -> Option<String> {
 /// session files that contain no parseable records.
 fn detect_engine_from_path(path: &Path) -> Option<Engine> {
     let path_str = path.to_str()?;
-    if path_str.contains("/.claude/projects/") {
+    if path_str.contains("/.claude/projects/")
+        || crate::discovery::claude::projects_root().is_some_and(|root| path.starts_with(root))
+    {
         return Some(Engine::Claude);
     }
     if path_str.contains("/.codex/sessions/")

@@ -25,9 +25,8 @@ pub struct RecoverOrphansArgs {
 
 /// Run `gaal index recover-orphans`.
 pub fn run_recover_orphans(args: RecoverOrphansArgs) -> Result<(), GaalError> {
-    let claude_projects_root = dirs::home_dir()
-        .ok_or_else(|| GaalError::Internal("home directory not found".to_string()))?
-        .join(".claude/projects");
+    let claude_projects_root = crate::discovery::claude::projects_root()
+        .ok_or_else(|| GaalError::Internal("Claude profile directory unavailable".to_string()))?;
     let subagent_files = collect_all_subagent_files(&claude_projects_root);
 
     let mut seen_paths = HashSet::new();

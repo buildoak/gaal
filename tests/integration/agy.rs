@@ -609,3 +609,172 @@ fn agy_transcript_renders_from_full_and_fallback_jsonl() {
     assert!(fallback_stdout.contains("Fallback transcript.jsonl fixture"));
     assert!(fallback_stdout.contains("src/discovery/agy.rs"));
 }
+
+#[test]
+fn current_agy_reports_native_usage_and_confirmed_file_command_and_error_facts() {
+    use gaal::parser::parse_session;
+
+    let fixtures = repo_root().join("tests/fixtures/agy/v1.5.32");
+    let read = |case: &str| parse_session(&fixtures.join(format!("{case}.jsonl"))).unwrap();
+    for (case, expected_kind, expected_subject) in [
+        ("read", "file_read", "/tmp/agy-fixture/witness.txt"),
+        ("write", "file_write", "/tmp/agy-fixture/allowed.txt"),
+    ] {
+        let session = read(case);
+        assert_eq!(session.meta.model.as_deref(), Some("gemini-3.1-pro-low"));
+        assert_eq!(
+            (session.total_input_tokens, session.total_output_tokens),
+            (24, 6)
+        );
+        assert_eq!(session.total_tools, 1);
+        let files: Vec<_> = session
+            .facts
+            .iter()
+            .filter(|fact| fact.fact_type.as_str() == expected_kind)
+            .collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].subject.as_deref(), Some(expected_subject));
+        assert!(!files[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("AGY_LOCAL_FILE_WITNESS"));
+    }
+    for (case, code, command) in [
+        ("count", 0, "wc -l witness.txt"),
+        ("nonzero", 1, "grep NO_MATCH witness.txt"),
+    ] {
+        let session = read(case);
+        assert_eq!(session.total_tools, 1);
+        let observed = session
+            .facts
+            .iter()
+            .find(|fact| fact.fact_type.as_str() == "command")
+            .unwrap();
+        assert_eq!(observed.detail.as_deref(), Some(command));
+        assert_eq!(observed.exit_code, Some(code));
+        assert_eq!(observed.success, Some(code == 0));
+        assert_eq!(
+            session
+                .facts
+                .iter()
+                .any(|fact| fact.fact_type.as_str() == "error"),
+            code != 0
+        );
+    }
+    for case in [
+        "denied-command",
+        "denied-write",
+        "missing",
+        "rate-limit",
+        "canceled-command",
+    ] {
+        let session = read(case);
+        assert_eq!(session.total_tools, 0, "{case}");
+        assert!(
+            session
+                .facts
+                .iter()
+                .any(|fact| fact.fact_type.as_str() == "error"),
+            "{case}"
+        );
+        assert!(
+            session.facts.iter().all(|fact| !matches!(
+                fact.fact_type.as_str(),
+                "file_read" | "file_write" | "command"
+            )),
+            "{case}"
+        );
+    }
+    let resumed = read("resume");
+    assert_eq!(resumed.total_turns, 2);
+    assert_eq!(
+        (resumed.total_input_tokens, resumed.total_output_tokens),
+        (24, 6)
+    );
+    assert_eq!(resumed.peak_context, 12);
+}
+
+#[test]
+fn agy_diagnostics_are_sanitized_in_facts_inspection_and_transcripts() {
+    let env = setup_env();
+    let path = env.home.join(".gemini/antigravity-cli/brain/12345678-90ab-cdef-1234-567890abcdef/.system_generated/logs/transcript_full.jsonl");
+    let transcript = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-06-20T10:00:00Z","content":"Synthetic error check"}
+{"step_index":1,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","created_at":"2026-06-20T10:00:01Z","error":"API error (attempt 1): Error 429, Message: PRIVATE_SENTINEL, Details: [PRIVATE_SENTINEL]","content":"PRIVATE_SENTINEL"}
+{"step_index":2,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","created_at":"2026-06-20T10:00:02Z","error":{"status_code":"503","message":"PRIVATE_SENTINEL"}}
+{"step_index":3,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","created_at":"2026-06-20T10:00:03Z","error_code":1234567,"content":"PRIVATE_SENTINEL"}
+{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-06-20T10:00:04Z","content":"Recovered."}
+"#;
+    fs::write(&path, transcript).unwrap();
+    assert_eq!(index_agy(&env)["errors"], 0);
+    let db = Connection::open(env.gaal_home.join("index.db")).unwrap();
+    let mut query = db
+        .prepare("SELECT detail FROM facts WHERE session_id=?1 AND fact_type='error' ORDER BY ts")
+        .unwrap();
+    let details = query
+        .query_map([PRIMARY_ID], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        details,
+        [
+            "Antigravity provider error (HTTP 429)",
+            "Antigravity provider error (HTTP 503)",
+            "Antigravity provider error"
+        ]
+    );
+    let parsed = gaal::parser::parse_session(&path).unwrap();
+    assert!(!serde_json::to_string(&parsed)
+        .unwrap()
+        .contains("PRIVATE_SENTINEL"));
+    let inspected = run_json(&env, &["inspect", PRIMARY_ID, "--trace"]);
+    assert!(!inspected.to_string().contains("PRIVATE_SENTINEL"));
+    let args = ["transcript", PRIMARY_ID, "--force", "--stdout"];
+    let rendered = assert_success(gaal(&env, &args), &args);
+    assert!(!rendered.contains("PRIVATE_SENTINEL"));
+    assert!(rendered.contains("Recovered."));
+    assert_eq!(fs::read_to_string(path).unwrap(), transcript);
+}
+
+#[test]
+fn agy_explicit_failures_cannot_create_false_file_actions() {
+    let env = setup_env();
+    let path = env.home.join(".gemini/antigravity-cli/brain/12345678-90ab-cdef-1234-567890abcdef/.system_generated/logs/transcript_full.jsonl");
+    fs::write(&path, r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-06-20T10:00:00Z","content":"Check failed operations"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"/tmp/agy-missing"}}]}
+{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","success":false,"content":"PRIVATE_SENTINEL"}
+{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"write_file","args":{"Path":"/tmp/agy-missing"}}]}
+{"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","success":true,"error":{"message":"PRIVATE_SENTINEL"},"content":"PRIVATE_SENTINEL"}
+{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"never-started"}}]}
+{"step_index":6,"source":"MODEL","type":"GENERIC","status":"DONE","success":false,"content":"Process exited with code 0"}
+{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"ran-and-failed"}}]}
+{"step_index":8,"source":"MODEL","type":"GENERIC","status":"DONE","success":false,"exit_code":2,"error":"PRIVATE_SENTINEL","content":"PRIVATE_SENTINEL"}
+{"step_index":9,"source":"MODEL","type":"VIEW_FILE","status":"DONE","success":false,"AbsolutePath":"/tmp/agy-missing","content":"PRIVATE_SENTINEL"}
+"#).unwrap();
+    let parsed = gaal::parser::parse_session(&path).unwrap();
+    assert_eq!(parsed.total_tools, 1);
+    assert_eq!(
+        parsed
+            .facts
+            .iter()
+            .filter(|fact| fact.fact_type.as_str() == "error")
+            .count(),
+        5
+    );
+    assert!(parsed
+        .facts
+        .iter()
+        .all(|fact| !matches!(fact.fact_type.as_str(), "file_read" | "file_write")));
+    let command = parsed
+        .facts
+        .iter()
+        .find(|fact| fact.fact_type.as_str() == "command")
+        .unwrap();
+    assert_eq!(command.detail.as_deref(), Some("ran-and-failed"));
+    assert_eq!(command.exit_code, Some(2));
+    assert_eq!(command.success, Some(false));
+    assert!(!serde_json::to_string(&parsed)
+        .unwrap()
+        .contains("PRIVATE_SENTINEL"));
+}

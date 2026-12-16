@@ -25,7 +25,9 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
     }
 
     let mut events: Vec<SessionEvent> = Vec::new();
-    let mut emitted_meta = false;
+    // Recent CLI versions start with a sessionId-only row. The first actual
+    // user/assistant messages carry the cwd, version and resolved model.
+    let mut head = ClaudeHeader::default();
 
     for line_result in reader.lines() {
         let line = line_result.context("failed to read Claude JSONL line")?;
@@ -44,40 +46,7 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
             .and_then(Value::as_str)
             .map(str::to_string);
 
-        if !emitted_meta {
-            let session_id = record
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let cwd = record
-                .get("cwd")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let version = record
-                .get("version")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let model = record
-                .get("model")
-                .and_then(Value::as_str)
-                .or_else(|| record.pointer("/message/model").and_then(Value::as_str))
-                .and_then(filter_model);
-            if session_id.is_some() || cwd.is_some() || version.is_some() || model.is_some() {
-                events.push(SessionEvent {
-                    timestamp: ts.clone(),
-                    kind: EventKind::Meta {
-                        session_id,
-                        model,
-                        cwd,
-                        version,
-                        forked_from_id: None,
-                        agent_role: None,
-                        agent_nickname: None,
-                    },
-                });
-                emitted_meta = true;
-            }
-        }
+        head.observe(&record);
 
         if let Some(usage) = extract_claude_usage_event(&record) {
             events.push(SessionEvent {
@@ -107,10 +76,14 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
             "user" => {
                 let content = record.pointer("/message/content").unwrap_or(&Value::Null);
                 let blocks = extract_claude_user_blocks(content);
-                events.push(SessionEvent {
-                    timestamp: ts.clone(),
-                    kind: EventKind::UserMessage { content: blocks },
-                });
+                // Claude writes tool completions in user envelopes. A tool
+                // result already has its own event and does not start a turn.
+                if !blocks.is_empty() {
+                    events.push(SessionEvent {
+                        timestamp: ts.clone(),
+                        kind: EventKind::UserMessage { content: blocks },
+                    });
+                }
 
                 for result in extract_claude_tool_result_events(content) {
                     events.push(SessionEvent {
@@ -120,6 +93,16 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
                 }
             }
             "assistant" => {
+                if record.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true) {
+                    let mut message = "Claude API error".to_string();
+                    if let Some(status) = record.get("apiErrorStatus").and_then(Value::as_u64) {
+                        message.push_str(&format!(" (HTTP {status})"));
+                    }
+                    events.push(SessionEvent {
+                        timestamp: ts.clone(),
+                        kind: EventKind::ProviderError { message },
+                    });
+                }
                 let content = record.pointer("/message/content").unwrap_or(&Value::Null);
                 let blocks = extract_claude_assistant_blocks(content);
                 let model = record
@@ -162,7 +145,81 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
         }
     }
 
+    if head.session_id.is_some()
+        || head.cwd.is_some()
+        || head.version.is_some()
+        || head.model.is_some()
+    {
+        events.insert(
+            0,
+            SessionEvent {
+                timestamp: head.started_at,
+                kind: EventKind::Meta {
+                    session_id: head.session_id,
+                    model: head.model,
+                    cwd: head.cwd,
+                    version: head.version,
+                    forked_from_id: None,
+                    agent_role: None,
+                    agent_nickname: None,
+                },
+            },
+        );
+    }
     Ok(events)
+}
+
+/// The same fields determine both discovery and direct transcript metadata.
+#[derive(Default)]
+pub(crate) struct ClaudeHeader {
+    pub(crate) session_id: Option<String>,
+    pub(crate) cwd: Option<String>,
+    pub(crate) version: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) started_at: Option<String>,
+}
+
+impl ClaudeHeader {
+    pub(crate) fn observe(&mut self, record: &Value) {
+        if self.session_id.is_none() {
+            self.session_id = record
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+        if self.cwd.is_none() {
+            self.cwd = record.get("cwd").and_then(Value::as_str).map(str::to_owned);
+        }
+        if self.version.is_none() {
+            self.version = record
+                .get("version")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+        if self.model.is_none() {
+            self.model = record
+                .get("model")
+                .and_then(Value::as_str)
+                .and_then(filter_model)
+                .or_else(|| {
+                    record
+                        .pointer("/message/model")
+                        .and_then(Value::as_str)
+                        .and_then(filter_model)
+                });
+        }
+        if self.started_at.is_none() {
+            self.started_at = record
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    record
+                        .pointer("/snapshot/timestamp")
+                        .and_then(Value::as_str)
+                })
+                .map(str::to_owned);
+        }
+    }
 }
 
 fn filter_model(model: &str) -> Option<String> {
@@ -210,29 +267,10 @@ fn extract_claude_user_blocks(content: &Value) -> Vec<ContentBlock> {
             continue;
         }
 
-        let block_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
-        match block_type {
-            "text" => {
-                let text = item
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                blocks.push(ContentBlock::Text(text));
+        if item.get("type").and_then(Value::as_str) == Some("text") {
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                blocks.push(ContentBlock::Text(text.to_owned()));
             }
-            "tool_result" => {
-                let tool_use_id = item
-                    .get("tool_use_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let content = tool_result_block_content(item.get("content"));
-                blocks.push(ContentBlock::ToolResult {
-                    tool_use_id,
-                    content,
-                });
-            }
-            _ => {}
         }
     }
 
@@ -324,27 +362,9 @@ fn extract_claude_tool_result_events(content: &Value) -> Vec<EventKind> {
     events
 }
 
-fn tool_result_block_content(content: Option<&Value>) -> String {
-    match content {
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(|item| {
-                (item.get("type").and_then(Value::as_str) == Some("text"))
-                    .then(|| item.get("text").and_then(Value::as_str))
-                    .flatten()
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        Some(Value::String(text)) => text.clone(),
-        Some(other) => other.to_string(),
-        None => Value::Null.to_string(),
-    }
-}
-
 fn tool_result_event_content(content: Option<&Value>) -> Option<String> {
     let value = content?;
     match value {
-        Value::Null => None,
         Value::String(text) => Some(text.clone()),
         Value::Array(items) => {
             let joined = items
@@ -356,13 +376,9 @@ fn tool_result_event_content(content: Option<&Value>) -> Option<String> {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            if joined.is_empty() {
-                Some(value.to_string())
-            } else {
-                Some(joined)
-            }
+            (!joined.is_empty()).then_some(joined)
         }
-        other => Some(other.to_string()),
+        _ => None,
     }
 }
 
@@ -418,4 +434,22 @@ fn as_i64_opt(value: Option<&Value>) -> Option<i64> {
         v.as_i64()
             .or_else(|| v.as_u64().and_then(|raw| i64::try_from(raw).ok()))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tool_result_event_content;
+    use serde_json::json;
+
+    #[test]
+    fn claude_tool_results_exclude_binary_and_unknown_payloads() {
+        let image = json!({"type":"image", "source":{"data":"OMIT_IMAGE_SENTINEL"}});
+        assert_eq!(tool_result_event_content(Some(&json!([image]))), None);
+        assert_eq!(tool_result_event_content(Some(&image)), None);
+        let mixed = json!([image, {"type":"text","text":"visible"}, {"type":"unknown","text":"OMIT_PRIVATE"}]);
+        assert_eq!(
+            tool_result_event_content(Some(&mixed)).as_deref(),
+            Some("visible")
+        );
+    }
 }

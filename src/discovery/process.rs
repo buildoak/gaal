@@ -1085,8 +1085,7 @@ fn map_cwd_to_jsonl(engine: &Engine, cwd: &str, pid: u32) -> Option<PathBuf> {
 }
 
 fn map_claude_cwd_to_jsonl(cwd: &str, pid: u32) -> Option<PathBuf> {
-    let home = dirs::home_dir()?;
-    let projects_root = home.join(".claude").join("projects");
+    let projects_root = crate::discovery::claude::projects_root()?;
 
     let pid_start = if pid > 0 {
         get_pid_start_time(pid)

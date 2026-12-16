@@ -6,6 +6,7 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeZone, Utc};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::db::queries::{
@@ -19,14 +20,14 @@ use super::types::{Engine, ParsedSession};
 
 const RESULT_EXIT_CODE_KEY: &str = "__gaal_explicit_exit_code";
 const RESULT_SUCCESS_KEY: &str = "__gaal_explicit_success";
-const SOURCE_SCHEMA_VERSION: &str = "grok-0.2.93-bundle-v1";
+const SOURCE_SCHEMA_VERSION: &str = "grok-acp-bundle-v2";
 const VISIBILITY_POLICY_VERSION: &str = "grok-visibility-v1";
 const TOOL_OUTPUT_LIMIT_CHARS: usize = 20_000;
 const TOOL_OUTPUT_PREVIEW_CHARS: usize = 16_000;
 
 /// Parse one native Grok Build session directory.
 ///
-/// Grok 0.2.x stores one logical session as a directory. `summary.json` is
+/// Grok 0.2.x and 1.0.112 store one logical session as a directory. `summary.json` is
 /// metadata; visible conversational facts come from `updates.jsonl` when it has
 /// recoverable visible events, with `chat_history.jsonl` as the fallback only.
 pub fn parse_session(session_dir: &Path, session_id: &str) -> Result<ParsedSession> {
@@ -44,16 +45,27 @@ pub fn parse_events(session_dir: &Path, session_id: &str) -> Result<Vec<SessionE
     let mut events = vec![summary_meta_event(session_id, summary.as_ref())];
 
     let updates_path = session_dir.join("updates.jsonl");
-    let (mut visible_events, visible_count) =
+    let (mut updates, visible_count) =
         parse_updates_jsonl(&updates_path).unwrap_or_else(|_| (Vec::new(), 0));
 
     if visible_count == 0 {
         let chat_path = session_dir.join("chat_history.jsonl");
-        visible_events =
-            parse_chat_history_jsonl(&chat_path, fallback_timestamp.as_deref()).unwrap_or_default();
+        events.extend(
+            parse_chat_history_jsonl(&chat_path, fallback_timestamp.as_deref()).unwrap_or_default(),
+        );
+        // Only the conversation falls back. A terminal-only update can still
+        // be the sole evidence of a refusal, failed request, or token ledger.
+        updates.retain(|event| {
+            matches!(
+                event.kind,
+                EventKind::Usage { .. }
+                    | EventKind::ProviderError { .. }
+                    | EventKind::StopSignal { .. }
+            )
+        });
     }
 
-    events.append(&mut visible_events);
+    events.append(&mut updates);
     Ok(events)
 }
 
@@ -145,12 +157,13 @@ pub fn source_state(session_dir: &Path, session_id: &str) -> GrokSourceState {
                 classify_chat_file(&path, &mut artifact);
                 chat_visible = artifact.visible_count;
             }
-            "prompt_context" | "system_prompt" | "rewind_points" => {
+            "prompt_context" | "system_prompt" | "rewind_points" | "tool_definitions"
+            | "resources_state" => {
                 artifact.visibility = "private_not_indexed".to_string();
                 artifact.parse_status = "skipped_private".to_string();
                 artifact.private_count = 1;
             }
-            "events" | "signals" => {
+            "events" | "signals" | "usage" | "lock" => {
                 artifact.visibility = "metadata_only".to_string();
                 artifact.parse_status = "metadata_only".to_string();
                 artifact.redacted_count = 1;
@@ -237,6 +250,17 @@ pub fn source_state(session_dir: &Path, session_id: &str) -> GrokSourceState {
     }
 }
 
+pub(crate) fn summary_cwd(summary: &Value) -> Option<String> {
+    // Newer headless sessions preserve the actual subdirectory separately.
+    ["/info/cwd", "/git_root_dir"].into_iter().find_map(|key| {
+        summary
+            .pointer(key)?
+            .as_str()
+            .filter(|path| !path.trim().is_empty())
+            .map(str::to_owned)
+    })
+}
+
 fn summary_meta_event(session_id: &str, summary: Option<&Value>) -> SessionEvent {
     SessionEvent {
         timestamp: summary_timestamp(summary),
@@ -246,10 +270,7 @@ fn summary_meta_event(session_id: &str, summary: Option<&Value>) -> SessionEvent
                 .and_then(|value| value.get("current_model_id"))
                 .and_then(Value::as_str)
                 .map(str::to_string),
-            cwd: summary
-                .and_then(|value| value.get("git_root_dir"))
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            cwd: summary.and_then(summary_cwd),
             version: summary
                 .and_then(|value| value.get("agent_name"))
                 .and_then(Value::as_str)
@@ -275,6 +296,14 @@ fn artifact_role(file_name: &str) -> String {
         "chat_history.jsonl" => "chat_history",
         "events.jsonl" => "events",
         "signals.json" => "signals",
+        "usage.json" => "usage",
+        "tool_definitions.json" => "tool_definitions",
+        "resources_state.json" => "resources_state",
+        "summary.json.lock"
+        | "updates.jsonl.lock"
+        | "chat_history.jsonl.lock"
+        | "usage.json.lock"
+        | "rewind_points.jsonl.lock" => "lock",
         "prompt_context.json" => "prompt_context",
         "system_prompt.txt" => "system_prompt",
         "rewind_points.jsonl" => "rewind_points",
@@ -363,7 +392,9 @@ fn classify_updates_file(path: &Path, artifact: &mut SourceArtifactRecord) {
                 artifact.visible_count += 1;
             }
             "agent_thought_chunk" => artifact.private_count += 1,
-            "turn_completed" | "hook_execution" => artifact.redacted_count += 1,
+            "turn_completed" | "hook_execution" | "background_tasks" | "retry_state" => {
+                artifact.redacted_count += 1
+            }
             "" => {
                 artifact.unknown_count += 1;
                 artifact.parse_status = format!("unknown_record_at_line_{}", idx + 1);
@@ -571,6 +602,41 @@ struct UpdateEventBuilder {
     emitted_result_ids: HashSet<String>,
 }
 
+// The native ACP prompt ledger includes both cache buckets in inputTokens.
+// Reject impossible counts and ignore all nested model/sidecar breakdowns.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PromptUsage {
+    input_tokens: u32,
+    output_tokens: u32,
+    #[serde(default)]
+    cached_read_tokens: u32,
+    #[serde(default)]
+    cache_creation_tokens: u32,
+    #[serde(default)]
+    reasoning_tokens: u32,
+}
+
+fn prompt_usage(update: &Value) -> Option<EventKind> {
+    let usage = PromptUsage::deserialize(update.get("usage")?).ok()?;
+    let uncached = usage
+        .input_tokens
+        .checked_sub(usage.cached_read_tokens)?
+        .checked_sub(usage.cache_creation_tokens)?;
+    Some(EventKind::Usage {
+        input_tokens: uncached.into(),
+        output_tokens: usage.output_tokens.into(),
+        cache_read_input_tokens: usage.cached_read_tokens.into(),
+        cache_creation_input_tokens: usage.cache_creation_tokens.into(),
+        reasoning_tokens: usage.reasoning_tokens.into(),
+        dedup_key: update
+            .get("prompt_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned),
+    })
+}
+
 impl UpdateEventBuilder {
     fn consume_update_record(&mut self, record: &Value) {
         let method = record
@@ -673,10 +739,36 @@ impl UpdateEventBuilder {
             "turn_completed" => {
                 self.flush_user(timestamp.clone());
                 self.flush_assistant(timestamp.clone());
+                if let Some(kind) = prompt_usage(update) {
+                    self.events.push(SessionEvent {
+                        timestamp: timestamp.clone(),
+                        kind,
+                    });
+                }
+                // Retry and provider bodies can echo private inputs. Only the
+                // final, allowlisted outcome becomes a searchable error fact.
+                let failure = match update.get("stop_reason").and_then(Value::as_str) {
+                    Some("refusal") => Some("Grok refused the request."),
+                    Some("error") => Some("Grok reported a turn error."),
+                    _ => None,
+                };
+                if let Some(message) = failure {
+                    self.events.push(SessionEvent {
+                        timestamp: timestamp.clone(),
+                        kind: EventKind::ProviderError {
+                            message: message.to_string(),
+                        },
+                    });
+                }
                 self.events.push(SessionEvent {
                     timestamp,
                     kind: EventKind::StopSignal {
-                        reason: "turn_completed".to_string(),
+                        reason: if failure.is_some() {
+                            "turn_failed"
+                        } else {
+                            "turn_completed"
+                        }
+                        .to_string(),
                     },
                 });
             }
@@ -1053,6 +1145,61 @@ mod tests {
             .filter_map(|fact| fact.detail.as_deref())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn projects_terminal_failures_without_provider_or_retry_bodies() {
+        for reason in ["error", "refusal"] {
+            let mut builder = UpdateEventBuilder::default();
+            for update in [
+                json!({"sessionUpdate":"retry_state","message":"PRIVATE_RETRY"}),
+                json!({"sessionUpdate":"turn_completed","stop_reason":reason,
+                       "agent_result":"PRIVATE_RESULT","error":{"message":"PRIVATE_ERROR"}}),
+            ] {
+                builder.consume_update_record(&json!({
+                    "method":"_x.ai/session/update","params":{"update":update}
+                }));
+            }
+            let (events, _) = builder.finish();
+            let parsed = facts::extract_parsed_session(&events, Engine::Grok, Path::new("test"));
+            assert_eq!(
+                parsed
+                    .facts
+                    .iter()
+                    .filter(|fact| fact.fact_type.as_str() == "error")
+                    .count(),
+                1
+            );
+            assert!(!all_fact_text(&parsed).contains("PRIVATE_"));
+        }
+    }
+
+    #[test]
+    fn counts_complete_prompt_usage_once_and_rejects_invalid_buckets() {
+        let update = json!({
+            "prompt_id": "p", "sessionUpdate": "turn_completed",
+            "usage": {"inputTokens": 15, "outputTokens": 6, "cachedReadTokens": 4,
+                "cacheCreationTokens": 3, "reasoningTokens": 2}
+        });
+        let record = json!({"method":"_x.ai/session/update","params":{"update":update}});
+        let mut builder = UpdateEventBuilder::default();
+        builder.consume_update_record(&record);
+        builder.consume_update_record(&record);
+        let (events, _) = builder.finish();
+        let parsed = facts::extract_parsed_session(&events, Engine::Grok, Path::new("test"));
+        assert_eq!(parsed.total_input_tokens, 8);
+        assert_eq!(parsed.cache_read_tokens, 4);
+        assert_eq!(parsed.cache_creation_tokens, 3);
+        assert_eq!(parsed.total_output_tokens, 6);
+        assert_eq!(parsed.reasoning_tokens, 2);
+        for invalid in [
+            json!({}),
+            json!({"inputTokens": -1, "outputTokens": 1}),
+            json!({"inputTokens": 2, "outputTokens": 1, "cachedReadTokens": 3}),
+            json!({"inputTokens": 2, "outputTokens": 1, "cachedReadTokens": 1, "cacheCreationTokens": 2}),
+        ] {
+            assert!(prompt_usage(&json!({"usage": invalid})).is_none());
+        }
     }
 
     #[test]

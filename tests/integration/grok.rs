@@ -82,6 +82,111 @@ fn run_json(env: &TestEnv, args: &[&str]) -> Value {
 }
 
 #[test]
+fn grok_1_0_112_resume_indexes_prompt_usage_and_the_actual_working_directory() {
+    const ID: &str = "11111111-2222-4333-8444-555555555555";
+    let mut env = setup_env();
+    env.grok_home = repo_root().join("tests/fixtures/grok-1.0.112");
+    let result = run_json(&env, &["index", "backfill", "--engine", "grok", "--force"]);
+    assert_eq!(result["indexed"], 1);
+    assert_eq!(result["errors"], 0);
+    let inspect = run_json(&env, &["inspect", ID, "--tokens", "--source"]);
+    assert_eq!(inspect["cwd"], "/fixture/repo/app");
+    assert_eq!(inspect["model"], "grok-test");
+    assert_eq!(inspect["turns"], 2);
+    assert_eq!(inspect["command_count"], 1);
+    // Three synthetic calls. Each used 12 prompt tokens, including 5 cached.
+    assert_eq!(inspect["tokens"]["input"], 21);
+    assert_eq!(inspect["tokens"]["output"], 12);
+    assert_eq!(inspect["token_breakdown"]["cache_read_input_tokens"], 15);
+    let sources = inspect["source"]["artifacts"].as_array().unwrap();
+    assert!(sources.iter().all(|a| a["unknown_count"] == 0));
+    assert!(sources
+        .iter()
+        .any(|a| a["role"] == "usage" && a["visibility"] == "metadata_only"));
+    let args = ["transcript", ID, "--stdout"];
+    let text = assert_success(gaal(&env, &args), &args);
+    for marker in [
+        "GROK_INPUT_ONE",
+        "GROK_REPLY_ONE",
+        "printf GROK_TOOL_REPLY",
+        "GROK_INPUT_TWO",
+        "GROK_REPLY_TWO",
+        "total_input_tokens: 21",
+        "cache_read_tokens: 15",
+    ] {
+        assert!(text.contains(marker), "missing {marker}");
+    }
+}
+
+#[test]
+fn grok_terminal_metadata_survives_missing_empty_and_fallback_history() {
+    let mut env = setup_env();
+    env.grok_home = env.root.join("terminal-only");
+    let root = env.grok_home.join("sessions/%2Ffixture%2Frepo");
+    let error = serde_json::json!({"sessionUpdate":"turn_completed", "stop_reason":"error",
+        "agent_result":"PRIVATE_AGENT_BODY","error":{"message":"PRIVATE_PROVIDER_BODY"}});
+    let usage = serde_json::json!({"sessionUpdate":"turn_completed","stop_reason":"end_turn",
+        "usage":{"inputTokens":5,"cachedReadTokens":5,"outputTokens":0}});
+    for (id, update, history) in [
+        (SESSION_TOOL_ID, &error, None),
+        (SESSION_FALLBACK_ID, &usage, Some("")),
+        (
+            "11111111-2222-4333-8444-555555555555",
+            &error,
+            Some(r#"{"type":"user","content":[{"type":"text","text":"fallback prompt"}]}"#),
+        ),
+    ] {
+        let dir = root.join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("summary.json"),
+            r#"{"created_at":"2026-12-16T18:00:00Z"}"#,
+        )
+        .unwrap();
+        let record = serde_json::json!({"method":"_x.ai/session/update","timestamp":1797447024,
+            "params":{"sessionId":id,"update":update}});
+        fs::write(dir.join("updates.jsonl"), record.to_string()).unwrap();
+        if let Some(text) = history {
+            fs::write(dir.join("chat_history.jsonl"), text).unwrap();
+        }
+    }
+    let result = run_json(&env, &["index", "backfill", "--engine", "grok", "--force"]);
+    assert_eq!(result["indexed"], 3);
+    let failed = run_json(&env, &["inspect", SESSION_TOOL_ID, "--trace"]);
+    assert_eq!(failed["turns"], 0);
+    assert!(!failed.to_string().contains("PRIVATE_"));
+    assert!(failed.to_string().contains("Grok reported a turn error."));
+    let ledger = run_json(&env, &["inspect", SESSION_FALLBACK_ID, "--tokens"]);
+    assert_eq!(ledger["turns"], 0);
+    assert_eq!(ledger["token_breakdown"]["cache_read_input_tokens"], 5);
+    let fallback = run_json(&env, &["inspect", "11111111-2222-4333-8444-555555555555"]);
+    assert_eq!(fallback["turns"], 1);
+    assert_eq!(fallback["error_count"], 1);
+}
+
+#[test]
+fn missing_grok_home_override_never_indexes_the_default_home() {
+    let mut env = setup_env();
+    let dir = env
+        .home
+        .join(".grok/sessions/fixture")
+        .join(SESSION_TOOL_ID);
+    fs::create_dir_all(&dir).unwrap();
+    let source = env
+        .grok_home
+        .join("sessions/%2Ftmp%2Fgaal-grok-fixture")
+        .join(SESSION_TOOL_ID);
+    for name in ["summary.json", "updates.jsonl"] {
+        fs::copy(source.join(name), dir.join(name)).unwrap();
+    }
+    env.grok_home = env.root.join("missing");
+    let result = run_json(&env, &["index", "backfill", "--engine", "grok", "--force"]);
+    assert_eq!(result["indexed"], 0);
+    assert_eq!(result["skipped"], 0);
+    assert_eq!(result["errors"], 0);
+}
+
+#[test]
 fn grok_default_backfill_indexes_searches_and_renders_native_sessions() {
     let env = setup_env();
 

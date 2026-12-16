@@ -1350,7 +1350,11 @@ fn events_to_session_data<'a>(
                 );
             }
 
-            EventKind::SubagentCompletion { .. } | EventKind::StopSignal { .. } => {}
+            // Provider errors are indexed separately. Render any user-visible
+            // assistant message once, through the ordinary message path.
+            EventKind::ProviderError { .. }
+            | EventKind::SubagentCompletion { .. }
+            | EventKind::StopSignal { .. } => {}
         }
     }
 
@@ -1377,8 +1381,6 @@ fn events_to_session_data<'a>(
     // The rendering code looks up tool results by ID in user_content blocks.
     // We already captured ToolResult events above; now inject them into
     // the appropriate turn's user_content if not already present.
-    // (For Claude, tool_results come inside UserMessage content blocks, which
-    //  we already handled. For standalone ToolResult events, inject them.)
     for turn in &mut turns {
         // Check which tool_use_ids appear in assistant_content
         let tool_ids: Vec<String> = turn

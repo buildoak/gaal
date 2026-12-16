@@ -32,38 +32,43 @@ pub fn run(args: FindArgs) -> Result<(), GaalError> {
     let roots = [
         (
             "claude",
-            home.join(".claude").join("projects"),
+            crate::discovery::claude::projects_root(),
             SaltRootKind::AnyJsonl,
         ),
-        ("codex", codex.join("sessions"), SaltRootKind::CodexPlain),
         (
             "codex",
-            codex.join("archived_sessions"),
+            Some(codex.join("sessions")),
+            SaltRootKind::CodexPlain,
+        ),
+        (
+            "codex",
+            Some(codex.join("archived_sessions")),
             SaltRootKind::CodexPlain,
         ),
         (
             "agy",
-            home.join(".gemini").join("antigravity-cli").join("brain"),
+            Some(home.join(".gemini").join("antigravity-cli").join("brain")),
             SaltRootKind::AgyBrainTranscripts,
         ),
         (
             "grok",
-            grok_sessions_root(&home),
+            crate::discovery::grok::grok_sessions_root(),
             SaltRootKind::GrokVisibleSources,
         ),
         (
             "codex",
-            codex.join("sessions"),
+            Some(codex.join("sessions")),
             SaltRootKind::CodexCompressed,
         ),
         (
             "codex",
-            codex.join("archived_sessions"),
+            Some(codex.join("archived_sessions")),
             SaltRootKind::CodexCompressed,
         ),
     ];
 
     for (engine_name, root, root_kind) in roots {
+        let Some(root) = root else { continue };
         if matches!(root_kind, SaltRootKind::CodexCompressed) && !args.include_compressed {
             continue;
         }
@@ -587,13 +592,6 @@ impl SaltRootKind {
             Self::GrokVisibleSources => is_grok_visible_source(path),
         }
     }
-}
-
-fn grok_sessions_root(home: &Path) -> PathBuf {
-    std::env::var_os("GROK_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".grok"))
-        .join("sessions")
 }
 
 fn is_grok_visible_source(path: &Path) -> bool {

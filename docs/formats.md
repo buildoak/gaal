@@ -1,5 +1,10 @@
 # Formats Reference
 
+**Codex is the supported engine.** For the experimental formats in this
+branch see [Claude Code](experimental-claude.md), [Antigravity
+CLI](experimental-agy.md) and [Grok Build](experimental-grok.md). A checked
+CLI version establishes only the behavior exercised by its fixtures.
+
 This page describes the output shapes, mode switches, and exit codes that agents and humans should expect from `gaal`.
 
 ## Output Modes
@@ -298,9 +303,9 @@ live activity or attribution.
 
 Current caveats:
 
-- No SQLite blob parsing for agy; the transcript JSONL is the source of truth.
-- Token and cost parity for agy is out of scope.
-- SQLite/blob sidecars for agy are out of scope.
+- Gaal reads the agy transcript JSONL.
+- The [1.5.32 experiment](experimental-agy.md) reads observed usage fields when available. Gaal does not price these calls.
+- SQLite and blob sidecars remain outside the scope of this parser.
 - Optional agent-mux sidecar metadata can fill model or missing cwd when a
   matching agy sidecar exists; Gaal does not require agent-mux.
 - Image generation is indexed and rendered through normalized tool facts and
@@ -309,7 +314,8 @@ Current caveats:
 ## Grok Build Multi-File Format
 
 Grok Build stores one logical session as a directory under
-`${GROK_HOME:-~/.grok}/sessions/<percent-encoded-cwd>/<full-uuid>/`. Gaal keeps
+`<Grok home>/sessions/<percent-encoded-cwd>/<full-uuid>/`. An explicit
+`GROK_HOME` selects the root. Otherwise Gaal uses `~/.grok`. Gaal keeps
 the full UUID as the canonical session/artifact ID and registers the unique
 last eight dash-stripped UUID characters as a lookup alias.
 
@@ -322,9 +328,10 @@ Relevant files:
 | `chat_history.jsonl` | Fallback only when updates contain no recoverable visible events. |
 | prompt-context, system-prompt, rewind, thought, and unknown/private surfaces | Excluded from visible facts and counted in source diagnostics where possible. |
 
-Gaal does not merge `updates.jsonl` and `chat_history.jsonl`; doing so would
-duplicate turns. Visible assistant/user/tool material is normalized into the
-common event/fact model. Tool results in either selected visible source are
+Gaal chooses one visible conversation source. If history supplies the
+conversation, typed terminal metadata can still supply usage and failure
+evidence without duplicating prompts or answers. Gaal normalizes visible messages and tool
+activity into its common event and fact model. Tool results in either selected visible source are
 eligible for commands, file activity, transcript rendering, search, and
 `find-salt` when their shape is supported.
 
@@ -335,12 +342,10 @@ the raw Grok source files.
 
 ## Search Index Rebuild Triggers
 
-These commands rebuild Tantivy:
-
-- `index backfill` after changes, pending refresh or an incompatible search index
-- `index reindex`
-- `index prune`
-- `index recover-orphans`
+A small Codex update replaces just the affected sessions in a compatible
+search index. Broad changes, orphan recovery, pruning and unknown or missing
+search state require a full rebuild. See [index publication](commands/index-tags.md)
+for recovery after an interruption.
 
 ## Codex Subagent JSONL Schema
 

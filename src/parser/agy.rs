@@ -29,6 +29,8 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
     let mut body_events = Vec::new();
     let mut pending_tools: VecDeque<PendingTool> = VecDeque::new();
     let mut first_ts: Option<String> = None;
+    let mut first_model = None;
+    let mut adjacent_plan = None;
     let mut line_offset = 0_u64;
 
     loop {
@@ -43,7 +45,8 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
         let line_start = line_offset;
         line_offset = line_offset.saturating_add(bytes_read as u64);
         let trimmed = line.trim();
-        if trimmed.is_empty() || line_start < offset {
+        let previous_plan = adjacent_plan.take();
+        if trimmed.is_empty() || line_offset < offset {
             continue;
         }
 
@@ -54,6 +57,15 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
         let Some(record_obj) = record.as_object() else {
             continue;
         };
+
+        // A backfill can split a tool request and its result. Read only the
+        // preceding record for context, never replay its usage or messages.
+        if line_start < offset {
+            if line_offset == offset {
+                adjacent_plan = generic_plan(record_obj);
+            }
+            continue;
+        }
 
         let ts = record_obj
             .get("created_at")
@@ -70,22 +82,39 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
 
         match record_type {
             "USER_INPUT" => {
+                pending_tools.clear();
                 if let Some(text) = text_content(record_obj.get("content")) {
                     body_events.push(SessionEvent {
                         timestamp: ts,
                         kind: EventKind::UserMessage {
-                            content: vec![ContentBlock::Text(text)],
+                            content: vec![ContentBlock::Text(user_request(&text).to_owned())],
                         },
                     });
                 }
             }
             "PLANNER_RESPONSE" => {
+                pending_tools.clear();
+                adjacent_plan = generic_plan(record_obj);
+                let model = record_obj
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .map(str::to_owned);
+                if first_model.is_none() {
+                    first_model = model.clone();
+                }
+                if let Some(kind) = planner_usage(record_obj) {
+                    body_events.push(SessionEvent {
+                        timestamp: ts.clone(),
+                        kind,
+                    });
+                }
                 if let Some(text) = text_content(record_obj.get("content")) {
                     body_events.push(SessionEvent {
                         timestamp: ts.clone(),
                         kind: EventKind::AssistantMessage {
                             content: vec![ContentBlock::Text(text)],
-                            model: None,
+                            model,
                             stop_reason: None,
                         },
                     });
@@ -112,10 +141,28 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
                     &mut body_events,
                 );
             }
-            "CHECKPOINT" | "EPHEMERAL_MESSAGE" | "SYSTEM_MESSAGE" | "GENERIC"
-            | "list_permissions" => {}
+            "GENERIC" => {
+                if let Some((expected, tool)) = previous_plan {
+                    pending_tools.clear();
+                    if record_obj.get("step_index").and_then(Value::as_u64) == Some(expected)
+                        && record_obj.get("source").and_then(Value::as_str) == Some("MODEL")
+                    {
+                        emit_generic_result(record_obj, tool, ts, &mut body_events);
+                    }
+                }
+            }
+            "CHECKPOINT" | "EPHEMERAL_MESSAGE" | "SYSTEM_MESSAGE" | "list_permissions" => {}
             "ERROR_MESSAGE" => {
-                if let Some(reason) = text_content(record_obj.get("content")) {
+                let message = provider_error_label(record_obj);
+                if record_obj.contains_key("error") || !record_obj.contains_key("content") {
+                    // Native retries may succeed later in the same session.
+                    body_events.push(SessionEvent {
+                        timestamp: ts,
+                        kind: EventKind::ProviderError { message },
+                    });
+                } else {
+                    // Older content-only errors also supplied a stop signal.
+                    // Never copy the native diagnostic into either event.
                     let id = record_obj
                         .get("step_index")
                         .and_then(Value::as_i64)
@@ -125,7 +172,7 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
                         timestamp: ts.clone(),
                         kind: EventKind::ToolResult {
                             tool_use_id: id,
-                            content: Some(reason.clone()),
+                            content: Some(message.clone()),
                             is_error: true,
                             tool_name: None,
                             tool_input: None,
@@ -133,7 +180,7 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
                     });
                     body_events.push(SessionEvent {
                         timestamp: ts,
-                        kind: EventKind::StopSignal { reason },
+                        kind: EventKind::StopSignal { reason: message },
                     });
                 }
             }
@@ -146,7 +193,7 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
             timestamp: first_ts,
             kind: EventKind::Meta {
                 session_id: session_id_from_path(path),
-                model: None,
+                model: first_model,
                 cwd: None,
                 version: None,
                 forked_from_id: None,
@@ -161,6 +208,213 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
     }
 }
 
+// Free-form provider diagnostics can echo request data, including in the
+// companion content field. Retain only a known HTTP status, never the body.
+fn provider_error_label(record: &Map<String, Value>) -> String {
+    fn known(code: u64) -> bool {
+        matches!(
+            code,
+            400 | 401 | 402 | 403 | 404 | 408 | 409 | 413 | 422 | 429 | 500 | 502 | 503 | 504
+        )
+    }
+    fn status(obj: &Map<String, Value>) -> Option<u64> {
+        ["status_code", "error_code", "code", "status"]
+            .iter()
+            .find_map(|key| {
+                let value = obj.get(*key)?;
+                value
+                    .as_u64()
+                    .or_else(|| value.as_str()?.parse().ok())
+                    .filter(|&n| known(n))
+            })
+    }
+    let code = status(record)
+        .or_else(|| status(record.get("error")?.as_object()?))
+        .or_else(|| {
+            // agy 1.5.32 emits "API error (attempt N): Error 429, Message: ...".
+            let line = record.get("error")?.as_str()?;
+            let (attempt, rest) = line
+                .strip_prefix("API error (attempt ")?
+                .split_once("): Error ")?;
+            attempt.parse::<u32>().ok()?;
+            let (code, _) = rest.split_once(", Message:")?;
+            code.parse().ok().filter(|&n| known(n))
+        });
+    match code {
+        Some(code) => format!("Antigravity provider error (HTTP {code})"),
+        None => "Antigravity provider error".to_owned(),
+    }
+}
+
+fn user_request(text: &str) -> &str {
+    if let Some((body, suffix)) = text
+        .strip_prefix("<USER_REQUEST>")
+        .and_then(|value| value.rsplit_once("</USER_REQUEST>"))
+    {
+        if suffix.trim().is_empty() || suffix.trim_start().starts_with("<ADDITIONAL_METADATA>") {
+            return body.trim();
+        }
+    }
+    text
+}
+
+fn planner_usage(record: &Map<String, Value>) -> Option<EventKind> {
+    if record.get("status")?.as_str()? != "DONE" || record.get("source")?.as_str()? != "MODEL" {
+        return None;
+    }
+    // 1.5.32 reports uncached input separately. Output includes thinking.
+    let count = |key: &str| {
+        record
+            .get(key)?
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(i64::from)
+    };
+    let input_tokens = count("input_tokens");
+    let output_tokens = count("output_tokens");
+    let cached = count("cache_read_tokens");
+    if input_tokens.is_none() && output_tokens.is_none() && cached.is_none() {
+        return None;
+    }
+    Some(EventKind::Usage {
+        input_tokens: input_tokens.unwrap_or_default(),
+        output_tokens: output_tokens.unwrap_or_default(),
+        cache_read_input_tokens: cached.unwrap_or_default(),
+        cache_creation_input_tokens: 0,
+        reasoning_tokens: 0,
+        dedup_key: record
+            .get("step_index")
+            .and_then(Value::as_u64)
+            .map(|n| format!("agy_step_{n}")),
+    })
+}
+
+// In the 1.5.32 transcript a GENERIC result has no name or call ID. Only
+// correlate a single immediately preceding request and consecutive step.
+// Keep a file path or command, never a file's planned contents.
+fn generic_plan(record: &Map<String, Value>) -> Option<(u64, ToolUseEvent)> {
+    if record.get("type")?.as_str()? != "PLANNER_RESPONSE"
+        || record.get("source")?.as_str()? != "MODEL"
+        || record.get("status")?.as_str()? != "DONE"
+        || explicit_failure(record)
+    {
+        return None;
+    }
+    let [call] = record.get("tool_calls")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let (name, field, key) = match call.get("name")?.as_str()? {
+        "run_command" => ("Bash", "CommandLine", "command"),
+        "read_file" => ("Read", "Path", "file_path"),
+        "write_file" => ("Write", "Path", "file_path"),
+        _ => return None,
+    };
+    let value = call.get("args")?.get(field)?.as_str()?;
+    if value.trim().is_empty() {
+        return None;
+    }
+    let expected = record.get("step_index")?.as_u64()?.checked_add(1)?;
+    Some((
+        expected,
+        ToolUseEvent {
+            id: tool_id(record, 0),
+            name: name.to_owned(),
+            input: serde_json::json!({ (key): value }),
+        },
+    ))
+}
+
+fn explicit_failure(record: &Map<String, Value>) -> bool {
+    let error = match record.get("error") {
+        None | Some(Value::Null | Value::Bool(false)) => false,
+        Some(Value::String(detail)) => !detail.trim().is_empty(),
+        Some(_) => true,
+    };
+    error
+        || record
+            .get("success")
+            .is_some_and(|value| value.as_bool() != Some(true))
+        || record.get("is_error").and_then(Value::as_bool) == Some(true)
+        || ["error_code", "status_code"].iter().any(|key| {
+            record
+                .get(*key)
+                .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
+                .is_some_and(|code| (400..=599).contains(&code))
+        })
+        || matches!(
+            record.get("status").and_then(Value::as_str),
+            Some(
+                "ERROR" | "FAILED" | "FAILURE" | "CANCELED" | "CANCELLED" | "TIMEOUT" | "TIMED_OUT"
+            )
+        )
+}
+
+fn unconfirmed_tool_error(id: String, ts: Option<String>) -> SessionEvent {
+    SessionEvent {
+        timestamp: ts,
+        kind: EventKind::ToolResult {
+            tool_use_id: id,
+            content: Some("Antigravity tool failed or was denied".to_owned()),
+            is_error: true,
+            tool_name: None,
+            tool_input: None,
+        },
+    }
+}
+
+fn emit_generic_result(
+    record: &Map<String, Value>,
+    tool: ToolUseEvent,
+    ts: Option<String>,
+    events: &mut Vec<SessionEvent>,
+) {
+    let status = record.get("status").and_then(Value::as_str);
+    let exit_code = record
+        .get("exit_code")
+        .and_then(Value::as_i64)
+        .and_then(|code| i32::try_from(code).ok());
+    let failed = explicit_failure(record) || exit_code.is_some_and(|code| code != 0);
+    let command = tool.name == "Bash";
+    if failed && (!command || exit_code.is_none()) {
+        // A denied command and a missing file both generate error evidence,
+        // but neither proves that a process ran or a file was accessed.
+        events.push(unconfirmed_tool_error(tool.id, ts));
+        return;
+    }
+    if !failed && status != Some("DONE") {
+        return;
+    }
+    if (command && exit_code.is_none()) || (!command && record.contains_key("exit_code")) {
+        return;
+    }
+    let mut input = add_result_status_metadata(tool.input.clone(), record);
+    if failed {
+        input[RESULT_SUCCESS_KEY] = Value::Bool(false);
+    }
+    let result = EventKind::ToolResult {
+        tool_use_id: tool.id.clone(),
+        content: if failed {
+            Some(append_exit_metadata(
+                "Antigravity command failed".to_owned(),
+                record,
+            ))
+        } else {
+            text_content(record.get("content"))
+        },
+        is_error: failed,
+        tool_name: Some(tool.name.clone()),
+        tool_input: Some(input),
+    };
+    events.push(SessionEvent {
+        timestamp: ts.clone(),
+        kind: EventKind::ToolUse(tool),
+    });
+    events.push(SessionEvent {
+        timestamp: ts,
+        kind: result,
+    });
+}
+
 fn emit_tool_execution(
     record: &Map<String, Value>,
     record_type: &str,
@@ -173,6 +427,16 @@ fn emit_tool_execution(
         .iter()
         .position(|tool| tool.name == canonical_name);
     let pending = pending_idx.and_then(|idx| pending_tools.remove(idx));
+
+    if matches!(canonical_name, "Read" | "Glob" | "Grep" | "GenerateImage")
+        && explicit_failure(record)
+    {
+        let id = pending
+            .map(|tool| tool.id)
+            .unwrap_or_else(|| tool_id(record, 0));
+        events.push(unconfirmed_tool_error(id, ts));
+        return;
+    }
 
     let (id, input) = if let Some(pending) = pending {
         let input = merge_tool_inputs(pending.input, derive_tool_input(record, record_type));
@@ -594,6 +858,51 @@ mod tests {
     }
 
     #[test]
+    fn generic_results_require_adjacent_unambiguous_native_evidence() {
+        let path = temp_transcript(
+            "ambiguous",
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"a"}},{"name":"read_file","args":{"Path":"b"}}]}
+{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"read"}
+{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"false"}}]}
+{"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Command exited with code 0."}
+{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"write_file","args":{"Path":"x"}}]}
+{"step_index":7,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Created file."}
+{"step_index":8,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"y"}}]}
+{"step_index":9,"source":"SYSTEM","type":"GENERIC","status":"DONE","content":"system note"}
+"#,
+        );
+        let events = parse_events(&path).unwrap();
+        fs::remove_dir_all(path.ancestors().nth(5).unwrap()).ok();
+        assert_eq!(events.len(), 1, "only metadata expected: {events:?}");
+    }
+
+    #[test]
+    fn generic_result_across_offset_does_not_replay_usage() {
+        let plan = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-3.1-pro-low","input_tokens":8,"cache_read_tokens":4,"output_tokens":5,"tool_calls":[{"name":"run_command","args":{"CommandLine":"wc -l witness.txt"}}]}"#;
+        let result =
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","exit_code":0}"#;
+        let path = temp_transcript("split", &format!("{plan}\n{result}\n"));
+        let events = parse_events(&path).unwrap();
+        let full = facts::extract_parsed_session(&events, crate::parser::Engine::Agy, &path);
+        let tail = parse_events_from_offset(&path, (plan.len() + 1) as u64).unwrap();
+        let parsed = facts::extract_parsed_session(&tail, crate::parser::Engine::Agy, &path);
+        fs::remove_dir_all(path.ancestors().nth(5).unwrap()).ok();
+        assert_eq!(
+            (
+                full.total_input_tokens,
+                full.cache_read_tokens,
+                full.peak_context
+            ),
+            (8, 4, 12)
+        );
+        assert_eq!(full.total_output_tokens, 5);
+        assert_eq!(parsed.total_input_tokens, 0);
+        assert_eq!(parsed.total_tools, 1);
+        assert_eq!(parsed.facts[0].exit_code, Some(0));
+        assert_eq!(parsed.facts[0].detail.as_deref(), Some("wc -l witness.txt"));
+    }
+
+    #[test]
     fn maps_user_assistant_and_command_events() {
         let path = temp_transcript(
             "command",
@@ -700,14 +1009,14 @@ mod tests {
         );
         assert!(events
             .iter()
-            .any(|event| matches!(&event.kind, EventKind::StopSignal { reason } if reason.contains("model output error"))));
+            .any(|event| matches!(&event.kind, EventKind::StopSignal { reason } if reason == "Antigravity provider error")));
         assert!(events.iter().any(|event| matches!(
             &event.kind,
             EventKind::ToolResult {
                 is_error: true,
                 content: Some(content),
                 ..
-            } if content.contains("model output error")
+            } if content == "Antigravity provider error"
         )));
     }
 

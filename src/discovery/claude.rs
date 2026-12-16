@@ -5,20 +5,29 @@ use std::time::SystemTime;
 use anyhow::Result;
 
 use crate::discovery::discover::{read_head_lines, DiscoveredSession};
+use crate::parser::claude::ClaudeHeader;
 use crate::parser::types::Engine;
 
 const HEAD_LINES: usize = 30;
 
-/// Discover Claude session JSONL files from `~/.claude/projects/<hash>/*.jsonl`.
+/// Use the selected Claude profile consistently. An explicitly empty or
+/// missing profile is never permission to scan the default projects tree.
+pub(crate) fn projects_root() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("CLAUDE_CONFIG_DIR") {
+        return (!path.is_empty()).then(|| PathBuf::from(path).join("projects"));
+    }
+    dirs::home_dir().map(|home| home.join(".claude/projects"))
+}
+
+/// Discover Claude session JSONL files from the selected projects tree.
 ///
 /// When `newer_than` is set, sessions whose on-disk mtime is older than the
 /// cutoff are skipped before any head-read or JSON parsing.  This keeps the
 /// incremental-backfill hot path off quiet sessions.
 pub fn discover_claude_sessions(newer_than: Option<SystemTime>) -> Result<Vec<DiscoveredSession>> {
-    let Some(home) = dirs::home_dir() else {
+    let Some(root) = projects_root() else {
         return Ok(Vec::new());
     };
-    let root = home.join(".claude").join("projects");
     if !root.exists() {
         return Ok(Vec::new());
     }
@@ -41,23 +50,35 @@ pub fn discover_claude_sessions(newer_than: Option<SystemTime>) -> Result<Vec<Di
         }
 
         let head = read_head_lines(&path, HEAD_LINES);
-        let (id, model, cwd, started_at) = parse_claude_head(&head);
+        let mut header = ClaudeHeader::default();
+        for line in head {
+            if let Ok(record) = serde_json::from_str(&line) {
+                header.observe(&record);
+            }
+            if header.session_id.is_some()
+                && header.model.is_some()
+                && header.cwd.is_some()
+                && header.started_at.is_some()
+            {
+                break;
+            }
+        }
         let fallback_id = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("unknown")
             .to_string();
 
-        let raw_id = id.unwrap_or(fallback_id);
+        let raw_id = header.session_id.unwrap_or(fallback_id);
         let short_id: String = raw_id.chars().take(8).collect();
 
         sessions.push(DiscoveredSession {
             id: short_id,
             engine: Engine::Claude,
             path,
-            model,
-            cwd,
-            started_at,
+            model: header.model,
+            cwd: header.cwd,
+            started_at: header.started_at,
             forked_from_id: None,
             file_size: meta.len(),
         });
@@ -115,63 +136,3 @@ fn collect_project_jsonl_files(root: &Path) -> Vec<PathBuf> {
 
     files
 }
-
-fn parse_claude_head(lines: &[String]) -> ClaudeHead {
-    let mut id: Option<String> = None;
-    let mut model: Option<String> = None;
-    let mut cwd: Option<String> = None;
-    let mut started_at: Option<String> = None;
-
-    for line in lines {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(record) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            continue;
-        };
-
-        if started_at.is_none() {
-            started_at = record
-                .get("timestamp")
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| {
-                    record
-                        .pointer("/snapshot/timestamp")
-                        .and_then(serde_json::Value::as_str)
-                })
-                .map(str::to_string);
-        }
-        if id.is_none() {
-            id = record
-                .get("sessionId")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string);
-        }
-        if cwd.is_none() {
-            cwd = record
-                .get("cwd")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string);
-        }
-        if model.is_none() {
-            model = record
-                .pointer("/message/model")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string);
-        }
-
-        if id.is_some() && model.is_some() && cwd.is_some() && started_at.is_some() {
-            break;
-        }
-    }
-
-    (id, model, cwd, started_at)
-}
-
-type ClaudeHead = (
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);

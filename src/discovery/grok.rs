@@ -6,6 +6,7 @@ use anyhow::Result;
 use serde_json::Value;
 
 use crate::discovery::discover::DiscoveredSession;
+use crate::parser::grok::summary_cwd;
 use crate::parser::types::Engine;
 
 const APPROVED_FILES: &[&str] = &[
@@ -44,12 +45,10 @@ fn discover_grok_sessions_from_root(
     discover_grok_sessions_from_root_inner(sessions_root, newer_than)
 }
 
-fn grok_sessions_root() -> Option<PathBuf> {
+pub(crate) fn grok_sessions_root() -> Option<PathBuf> {
     if let Some(home) = std::env::var_os("GROK_HOME") {
-        let root = PathBuf::from(home).join("sessions");
-        if root.exists() {
-            return Some(root);
-        }
+        // A new or empty isolated home must never fall back to personal sessions.
+        return (!home.is_empty()).then(|| PathBuf::from(home).join("sessions"));
     }
     dirs::home_dir().map(|home| home.join(".grok").join("sessions"))
 }
@@ -121,9 +120,7 @@ fn discover_grok_sessions_from_root_inner(
                     .map(str::to_string),
                 cwd: summary
                     .as_ref()
-                    .and_then(|value| value.get("git_root_dir"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
+                    .and_then(summary_cwd)
                     .or_else(|| decode_grok_cwd(&encoded_cwd)),
                 started_at: summary
                     .as_ref()

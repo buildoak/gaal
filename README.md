@@ -1,7 +1,11 @@
 # gaal
 
-**Current support is limited to Codex.** Other parsers remain available for
-older archives. Their compatibility with current releases is unverified.
+**Current support is limited to Codex.** This experimental branch also tests
+[Claude Code](docs/experimental-claude.md),
+[Antigravity CLI](docs/experimental-agy.md) and
+[Grok Build](docs/experimental-grok.md) with signed macOS clients and a
+local provider fixture. Hosted inference, account access and billing remain
+unverified.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-macOS-lightgrey)
@@ -304,17 +308,16 @@ default; add `--stdout` when you want markdown printed to stdout.
 
 ## Supported Engines
 
-Codex is the only supported engine. The other rows record historical parser
-coverage for users who still have those local traces. Versions identify the
-formats tested at the time.
+The version column identifies tested formats. Each experimental row links to
+the exact checks and limitations. Use a fresh `GAAL_HOME` for these trials.
 
 | Engine | Source | Last known working harness | Status |
 | --- | --- | --- | --- |
 | Codex | `$CODEX_HOME` or `~/.codex`, both `sessions` and `archived_sessions`, plain or Zstandard JSONL | `codex-cli 0.177.3` and `0.178.0` | Supported |
-| Claude Code | `~/.claude/projects/.../*.jsonl` | `2.1.126 (Claude Code)` | Legacy, unsupported |
-| Antigravity CLI (`agy`) | `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl`, falling back to `transcript.jsonl` | `agy 1.0.11` | Legacy, unsupported |
+| Claude Code | `$CLAUDE_CONFIG_DIR/projects` or `~/.claude/projects` | 2.1.349 and 2.1.199 | [Experimental](docs/experimental-claude.md) |
+| Antigravity CLI (`agy`) | `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/` | 1.5.32 | [Experimental](docs/experimental-agy.md) |
 | Hermes Agent | `~/.hermes/state.db` or `HERMES_STATE_DB` / `HERMES_HOME` overrides | `state.db` schema `6`; binary version not exposed | Legacy, unsupported |
-| Grok Build | `${GROK_HOME:-~/.grok}/sessions/<encoded-cwd>/<uuid>/` | `grok 0.2.93` (`grok-4.5`) | Legacy, unsupported |
+| Grok Build | `$GROK_HOME/sessions` or `~/.grok/sessions` | 1.0.112 | [Experimental](docs/experimental-grok.md) |
 | <span style="color:#6a737d">Gemini CLI</span> | `~/.gemini/tmp/*/chats/session-*.json` | `0.36.0` | Legacy, unsupported |
 
 For a Codex-only refresh, use `gaal index backfill --engine codex`.

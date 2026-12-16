@@ -28,6 +28,11 @@ pub enum EventKind {
         model: Option<String>,
         stop_reason: Option<String>,
     },
+    /// An explicit provider failure, independent of any tool call. The source
+    /// adapter supplies a short diagnostic without raw request or response data.
+    ProviderError {
+        message: String,
+    },
     /// Native turn start or metadata update, independent of prompt counting.
     CodexTurn(CodexTurn),
     /// One observed process, distinct from its outer tool invocation.

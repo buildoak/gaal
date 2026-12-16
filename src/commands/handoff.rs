@@ -2321,11 +2321,9 @@ fn resolve_jsonl_for_pid(pid: u32) -> Option<PathBuf> {
 
 fn resolve_jsonl_via_cwd(pid: u32, engine: &str) -> Option<PathBuf> {
     let cwd = resolve_cwd_for_pid(pid)?;
-    let home = dirs::home_dir()?;
-
     match engine {
         "claude" => {
-            let projects_root = home.join(".claude").join("projects");
+            let projects_root = crate::discovery::claude::projects_root()?;
             let encoded = cwd.replace('/', "-");
             if let Some(path) = latest_jsonl_in_dir(&projects_root.join(&encoded)) {
                 return Some(path);

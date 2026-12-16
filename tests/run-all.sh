@@ -3,6 +3,8 @@ set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+# Test homes must never inherit a caller's custom trace roots.
+unset CLAUDE_CONFIG_DIR GROK_HOME
 
 TMP_ROOT=""
 

@@ -577,6 +577,19 @@ pub(crate) fn extract_session_with_turn_offset(
                 }
             }
 
+            EventKind::ProviderError { message } => facts.push(Fact {
+                execution: None,
+                id: None,
+                session_id: String::new(),
+                ts: ts_str,
+                turn_number: prompt_for(current_native_turn),
+                fact_type: FactType::Error,
+                subject: None,
+                detail: Some(message.clone()),
+                exit_code: None,
+                success: Some(false),
+            }),
+
             // ── Stop signal ───────────────────────────────────────
             EventKind::StopSignal { reason } => {
                 last_stop_reason = Some(reason.clone());
