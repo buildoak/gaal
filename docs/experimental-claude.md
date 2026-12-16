@@ -56,3 +56,44 @@ to standard output may only be available to the dispatcher. The probe covers
 transcripts. Provider access, interactive UI, subagent trees and other CLI
 versions remain outside this verification. An existing index needs a fresh
 Claude backfill with `--force` to apply the changed prompt counts to old rows.
+
+## Historical child sessions
+
+A modern child normally lives under `<session>/subagents/agent-<id>.jsonl`.
+Some older clients placed it beside the parent JSONL. For the flat layout,
+Gaal requires a matching native agent ID, a positive sidechain marker, a
+valid parent UUID and its regular JSONL in the same project. Header inspection
+stops after 30 lines or 1 MiB. A nested file takes priority over a flat copy.
+A shortened ID must identify a single file and a single parent result.
+
+Keep a separate test index. After indexing the parents, run
+`gaal index recover-orphans --dry-run`. The preview can read an empty
+index without creating it. Actual recovery is a separate write that may
+create placeholder rows for missing parents. Check the JSON error count,
+then preview again. A zero count on the second preview confirms that no
+eligible child file is still awaiting recovery. A placeholder contains no
+recovered parent transcript.
+
+Repeated helper prefixes cannot safely identify siblings. Gaal preserves the
+existing identifier for the same source path, respects legacy 12-character
+IDs when naming transcripts and checks each new ID against stored sessions
+and aliases. Ordinary hexadecimal agent IDs retain a short prefix when free.
+Named helpers and collisions use a deterministic eight-character identifier
+derived from the parent and complete agent ID. A conflicting parent is held
+for review. These rules cannot restore bytes already deleted from disk.
+
+When a standalone handoff and a linked child share a file, only the uniquely
+linked child is refreshed. An imported handoff can stand in for a parent
+when the stored ID and legacy marker agree, an actual handoff exists, the
+row carries no indexed turns, tools or offset, and the parent prefix is
+unambiguous. A verified flat child already occupying its parent's short ID
+keeps its tags and history. In that case the exact parent file gets a
+distinct key, which survives the parent's first real prompt.
+
+Use separate tests for recovery and current client behavior. The historical
+layout tests use synthetic files. They do not certify that the current
+client emits the same layout.
+
+```sh
+cargo test --locked --test claude_recovery --test claude_flat_children
+```

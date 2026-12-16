@@ -153,6 +153,11 @@ pub(super) fn candidates(
     if let Some(since) = since {
         sessions.retain(|session| session_on_or_after(session, since));
     }
+    if engine == Engine::Claude {
+        for session in &mut sessions {
+            session.id = super::claude_parent_key(conn, &session.id, &session.path)?;
+        }
+    }
     let mut unmatched = None;
     let mut ambiguous = 0;
     if engine == Engine::Codex {

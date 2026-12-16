@@ -4,11 +4,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
-use rusqlite::{named_params, OptionalExtension};
+use rusqlite::named_params;
 use serde_json::json;
 
-use crate::db::open_db;
 use crate::db::queries::{add_tag, get_session, insert_facts_batch, upsert_session, SessionRow};
+use crate::db::{open_db, open_preview_db};
 use crate::error::GaalError;
 use crate::output::json::print_json;
 use crate::parser::parse_session;
@@ -21,6 +21,39 @@ use super::{file_len_i64, normalize_facts, resolve_subagent_session_id, EPOCH_RF
 pub struct RecoverOrphansArgs {
     /// Preview mode — report findings without DB writes.
     pub dry_run: bool,
+}
+
+fn matching_parent(
+    conn: &rusqlite::Connection,
+    row: &SessionRow,
+    parent_uuid: &str,
+) -> Result<bool, GaalError> {
+    if row.engine != "claude" || row.parent_id.is_some() || row.session_type == "subagent" {
+        return Ok(false);
+    }
+    if row.jsonl_path == "(recovered)"
+        || std::path::Path::new(&row.jsonl_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            == Some(parent_uuid)
+    {
+        return Ok(true);
+    }
+    // Early imports created a local handoff stub instead of a source path.
+    // Accept only that exact format, with a corroborating saved handoff and
+    // no indexed conversation of its own. Preserve its original metadata.
+    if row.jsonl_path != format!("eywa://{}", row.id)
+        || row.total_turns != 0
+        || row.total_tools != 0
+        || row.last_indexed_offset != 0
+    {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM handoffs WHERE session_id=?1)",
+        [&row.id],
+        |r| r.get(0),
+    )?)
 }
 
 /// Run `gaal index recover-orphans`.
@@ -51,14 +84,40 @@ pub fn run_recover_orphans(args: RecoverOrphansArgs) -> Result<(), GaalError> {
         deduped_files.push((subagent_file, canonical_path));
     }
 
-    let mut conn = open_db()?;
+    // Include already linked siblings. A new child with a colliding parent
+    // prefix must not inherit an old placeholder's unrelated children.
+    let mut parents = HashMap::new();
+    let mut ambiguous = HashSet::new();
+    for (file, _) in &deduped_files {
+        let Some(parent) = file.parent_session_dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let prefix = parent.chars().take(8).collect::<String>();
+        if parents
+            .insert(prefix.clone(), parent)
+            .is_some_and(|prior| prior != parent)
+        {
+            ambiguous.insert(prefix);
+        }
+    }
+    let mut conn = if args.dry_run {
+        open_preview_db()?
+    } else {
+        open_db()?
+    };
     let mut orphan_groups: HashMap<String, Vec<(crate::subagent::SubagentFile, PathBuf)>> =
         HashMap::new();
 
     {
-        let mut stmt = conn
-            .prepare("SELECT parent_id FROM sessions WHERE jsonl_path = :path LIMIT 1")
-            .map_err(GaalError::from)?;
+        // A read-only preview may be looking at a database with no path index.
+        // One scan works there too, without migrating the live store.
+        let mut stmt = conn.prepare(
+            "SELECT jsonl_path FROM sessions WHERE engine='claude'
+            AND session_type='subagent' AND parent_id IS NOT NULL",
+        )?;
+        let linked: HashSet<PathBuf> = stmt
+            .query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?
+            .collect::<Result<_, _>>()?;
 
         for (subagent_file, canonical_path) in deduped_files {
             let Some(parent_uuid) = subagent_file
@@ -74,15 +133,7 @@ pub fn run_recover_orphans(args: RecoverOrphansArgs) -> Result<(), GaalError> {
                 continue;
             };
 
-            let canonical_path_str = canonical_path.to_string_lossy().to_string();
-            let existing_parent_id: Option<Option<String>> = stmt
-                .query_row(named_params! { ":path": &canonical_path_str }, |row| {
-                    row.get(0)
-                })
-                .optional()
-                .map_err(GaalError::from)?;
-
-            if matches!(existing_parent_id, Some(Some(_))) {
+            if linked.contains(&canonical_path) {
                 continue;
             }
 
@@ -128,7 +179,22 @@ pub fn run_recover_orphans(args: RecoverOrphansArgs) -> Result<(), GaalError> {
             continue;
         }
 
+        let native_path = group[0].0.parent_session_dir.with_extension("jsonl");
+        let natural_key = parent_short_id;
+        let parent_short_id = super::claude_parent_key(&conn, &natural_key, &native_path)?;
         let parent_exists = get_session(&conn, &parent_short_id)?;
+        let unrelated = match parent_exists.as_ref() {
+            Some(row) => !matching_parent(&conn, row, &parent_uuid)?,
+            None => false,
+        };
+        if unrelated
+            || ambiguous.contains(&natural_key)
+            || (parent_exists.is_none() && super::session_name_taken(&conn, &parent_short_id)?)
+        {
+            errors += group.len();
+            eprintln!("recover-orphans warning: conflicting parent identity {parent_short_id}");
+            continue;
+        }
         if parent_exists.is_none() {
             let mut ghost_cwd = None;
             let mut ghost_started_at: Option<String> = None;
@@ -184,7 +250,11 @@ pub fn run_recover_orphans(args: RecoverOrphansArgs) -> Result<(), GaalError> {
                 last_event_at: None,
                 parent_id: None,
                 session_type: "coordinator".to_string(),
-                jsonl_path: "(recovered)".to_string(),
+                jsonl_path: if parent_short_id == natural_key {
+                    "(recovered)".to_owned()
+                } else {
+                    native_path.to_string_lossy().into_owned()
+                },
                 total_input_tokens: 0,
                 total_output_tokens: 0,
                 cache_read_tokens: 0,
@@ -232,7 +302,7 @@ pub fn run_recover_orphans(args: RecoverOrphansArgs) -> Result<(), GaalError> {
             };
 
             let Some(child_id) =
-                resolve_subagent_session_id(&conn, &subagent_file.agent_id, &parent_short_id)?
+                resolve_subagent_session_id(&conn, canonical_path, &parent_short_id)?
             else {
                 errors += 1;
                 eprintln!(

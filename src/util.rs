@@ -32,6 +32,13 @@ pub fn hermes_alias_candidate(session_id: &str, counter: u32) -> String {
     base32_8(stable_hash64(input.as_bytes()))
 }
 
+/// A Claude helper name can have a constant prefix across thousands of
+/// files. Keep the eight-character display contract without truncating it.
+pub(crate) fn claude_child_candidate(parent: &str, agent: &str, counter: u32) -> String {
+    let key = format!("claude-child:{parent}:{agent}:{counter}");
+    base32_8(stable_hash64(key.as_bytes()))
+}
+
 pub fn is_hermes_alias(value: &str) -> bool {
     value.len() == HERMES_ALIAS_LEN
         && value
@@ -67,7 +74,9 @@ pub(crate) fn is_uuid(value: &str) -> bool {
 
 /// Return the filename/session-display identifier used for derived artifacts.
 ///
-/// Claude, Gemini, and agy keep the historic first-8 convention. Codex session
+/// Claude UUIDs, Gemini and agy use the first eight characters. Preserve
+/// assigned 12-character Claude child IDs. Truncation here previously merged
+/// the transcript files of siblings with the same native prefix. Codex session
 /// IDs use the discovery suffix even when rendering a raw UUID. Hermes and Grok keep full
 /// sanitized IDs for artifacts; their short IDs live in the alias registry.
 pub fn session_artifact_id(engine: &str, id: &str) -> String {
@@ -75,7 +84,13 @@ pub fn session_artifact_id(engine: &str, id: &str) -> String {
         return crate::discovery::codex::truncate_codex_id(id);
     }
     let sanitized = sanitize_filename(id);
-    if matches!(engine, "hermes" | "grok") {
+    if matches!(engine, "hermes" | "grok")
+        || (engine == "claude"
+            && id.len() == 12
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+    {
         sanitized
     } else {
         sanitized.chars().take(8).collect()
@@ -139,7 +154,18 @@ mod tests {
             session_artifact_id("grok", "019f46d3-79f7-74a2-a11c-0d1df7cc19be"),
             "019f46d3-79f7-74a2-a11c-0d1df7cc19be"
         );
-        assert_eq!(session_artifact_id("claude", "abcdef123456"), "abcdef12");
+        assert_eq!(
+            session_artifact_id("claude", "abcdef123456"),
+            "abcdef123456"
+        );
+        assert_eq!(
+            session_artifact_id("claude", "acompact-001"),
+            "acompact-001"
+        );
+        assert_eq!(
+            session_artifact_id("claude", "acompact-002"),
+            "acompact-002"
+        );
     }
 
     #[test]

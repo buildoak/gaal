@@ -214,7 +214,10 @@ An ordinary backfill never invokes this command.
 
 ## `index recover-orphans`
 
-One-off recovery for subagent JSONL files orphaned when Claude Code's 30-day cleanup deletes parent session files. Scans `~/.claude/projects/` for subagent files whose parent session is missing or unlinked, creates ghost parent records tagged `_recovered`, and indexes the orphaned subagents.
+Explicit recovery scans the [selected Claude profile](../experimental-claude.md#historical-child-sessions)
+for unlinked child transcripts. It recognizes nested files and verified flat
+sidechains. A missing parent can receive a placeholder tagged `_recovered`.
+This command never reconstructs a missing conversation from its children.
 
 Usage:
 
@@ -231,7 +234,7 @@ Output:
 - Dry-run: `{ "orphan_files": N, "parent_groups": N, "dry_run": true }`
 - Live: `{ "ghosts_created": N, "subagents_indexed": N, "errors": N }`
 
-Run with `--dry-run` first. This is an admin-only recovery tool, not part of normal workflow.
+Run with `--dry-run` first. Check the live error count and repeat the preview after recovery. The scheduled backfill does not invoke it.
 
 ## Operational Note
 

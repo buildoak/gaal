@@ -809,7 +809,15 @@ fn index_with_intent(
     if parsed.total_turns == 0 && !hermes_has_summary_or_tools && !has_error && !grok_has_usage {
         if let Some(row) = existing.as_ref() {
             // Prune stale zero-turn sessions from the DB on re-index.
-            if row.total_turns == 0 {
+            // A queue-only parent can already own recovered children.
+            let keep_parent = discovered.engine == Engine::Claude
+                && row.session_type == "coordinator"
+                && conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE parent_id=?1)",
+                    [&row.id],
+                    |r| r.get::<_, bool>(0),
+                )?;
+            if row.total_turns == 0 && !keep_parent {
                 delete_session(conn, &row.id)?;
             }
         }
@@ -903,17 +911,20 @@ fn index_subagents(
             continue;
         };
 
-        let child_id =
-            match resolve_subagent_session_id(conn, &summary.meta.agent_id, parent_session_id)? {
-                Some(id) => id,
-                None => {
-                    eprintln!(
-                        "  -> subagent indexing warning: id collision for agent {} under parent {}",
-                        summary.meta.agent_id, parent_session_id
-                    );
-                    continue;
-                }
-            };
+        let Ok(jsonl_path) = fs::canonicalize(jsonl_path) else {
+            continue;
+        };
+        let jsonl_path = jsonl_path.as_path();
+        let child_id = match resolve_subagent_session_id(conn, jsonl_path, parent_session_id)? {
+            Some(id) => id,
+            None => {
+                eprintln!(
+                    "  -> subagent indexing warning: id collision for agent {} under parent {}",
+                    summary.meta.agent_id, parent_session_id
+                );
+                continue;
+            }
+        };
 
         let parsed = match parse_session(jsonl_path) {
             Ok(parsed) => parsed,
@@ -1024,37 +1035,131 @@ fn index_subagents(
     Ok(indexed)
 }
 
+/// Some historic flat child files were indexed under the parent's short
+/// UUID. Preserve that row and its annotations. Only a native sidechain
+/// header naming this exact parent permits assigning a separate parent ID.
+pub(super) fn claude_parent_key(
+    conn: &Connection,
+    short: &str,
+    parent: &Path,
+) -> Result<String, GaalError> {
+    let Some(row) = get_session(conn, short)? else {
+        return Ok(short.to_owned());
+    };
+    let child = Path::new(&row.jsonl_path);
+    if row.engine != "claude"
+        || child == parent
+        || !child
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("agent-"))
+    {
+        return Ok(short.to_owned());
+    }
+    let Some(proven) = crate::subagent::discovery::verified_flat_parent(child) else {
+        return Ok(short.to_owned());
+    };
+    // A nested orphan can outlive its parent file. A different flat
+    // child's matching prefix is insufficient to identify that parent.
+    let Ok(canonical) = fs::canonicalize(parent) else {
+        return Ok(short.to_owned());
+    };
+    if fs::canonicalize(&proven).ok().as_deref() != Some(canonical.as_path()) {
+        return Ok(short.to_owned());
+    }
+    let uuid = proven
+        .file_stem()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default();
+    let key = crate::util::claude_child_candidate(uuid, "", 0);
+    if let Some(owner) = get_session(conn, &key)? {
+        if owner.engine == "claude"
+            && owner.parent_id.is_none()
+            && Path::new(&owner.jsonl_path) == parent
+        {
+            return Ok(key);
+        }
+    } else if !session_name_taken(conn, &key)? {
+        return Ok(key);
+    }
+    Err(GaalError::Internal(format!(
+        "ambiguous Claude parent key for {short}"
+    )))
+}
+
+/// Do not identify a child by its parent alone. Siblings can share both
+/// historical prefix lengths. Find the exact source first so an old 12-byte
+/// ID, a detached child or a previously resolved collision keeps its ID.
 pub(super) fn resolve_subagent_session_id(
     conn: &rusqlite::Connection,
-    agent_id: &str,
+    path: &Path,
     parent_session_id: &str,
 ) -> Result<Option<String>, GaalError> {
-    for prefix_len in [8usize, 12usize] {
-        let candidate: String = agent_id.chars().take(prefix_len).collect();
-        if candidate.is_empty() {
+    let Some(agent) = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix("agent-"))
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    // Old handoff imports can point an additional standalone row at a
+    // child's file. Update the uniquely linked child and leave the summary
+    // alone. Two competing owners are unsafe even if their prefixes agree.
+    let mut stmt = conn.prepare_cached(
+        "SELECT id,engine,session_type,parent_id FROM sessions WHERE jsonl_path=?1",
+    )?;
+    let mut matches = stmt.query([path.to_string_lossy().as_ref()])?;
+    let mut linked = None;
+    let mut detached = None;
+    let mut count = 0;
+    while let Some(row) = matches.next()? {
+        let id: String = row.get(0)?;
+        let engine: String = row.get(1)?;
+        let kind: String = row.get(2)?;
+        let owner: Option<String> = row.get(3)?;
+        if engine != "claude" || id == parent_session_id {
             return Ok(None);
         }
-
-        match get_session(conn, &candidate)? {
-            None => return Ok(Some(candidate)),
-            Some(existing) if existing.parent_id.as_deref() == Some(parent_session_id) => {
-                return Ok(Some(candidate));
+        match (kind.as_str(), owner.as_deref()) {
+            ("subagent", Some(parent)) if parent == parent_session_id && linked.is_none() => {
+                linked = Some(id)
             }
-            // Orphaned subagent row (parent_id = NULL) — claim it for this parent
-            // instead of falling through to create a 12-char duplicate.
-            // The subsequent upsert_session will set the correct parent_id.
-            Some(existing)
-                if existing.parent_id.is_none()
-                    && existing.session_type == "subagent"
-                    && agent_id.starts_with(&candidate) =>
-            {
-                return Ok(Some(candidate));
-            }
-            Some(_) => continue,
+            ("subagent" | "standalone", None) => detached = Some(id),
+            _ => return Ok(None),
         }
+        count += 1;
+    }
+    if count > 0 {
+        return Ok(if count == 1 {
+            linked.or(detached)
+        } else {
+            linked
+        });
     }
 
+    // Keep familiar short IDs for ordinary hex filenames. For synthetic
+    // helper names (e.g. aprompt_suggestion-*) use the complete identifier.
+    let short = agent
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit())
+        .then(|| agent.chars().take(8).collect::<String>());
+    let fallback =
+        (0..64).map(|n| crate::util::claude_child_candidate(parent_session_id, agent, n));
+    for candidate in short.into_iter().chain(fallback) {
+        if !session_name_taken(conn, &candidate)? {
+            return Ok(Some(candidate));
+        }
+    }
     Ok(None)
+}
+
+pub(super) fn session_name_taken(conn: &Connection, id: &str) -> Result<bool, GaalError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)
+        OR EXISTS(SELECT 1 FROM session_aliases WHERE alias=?1)",
+        [id],
+        |row| row.get(0),
+    )?)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1094,6 +1199,15 @@ fn resolve_index_collision(
         return Ok(IndexCollisionPolicy::Safe);
     }
 
+    if discovered_engine == "claude"
+        && Path::new(existing_path)
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("agent-"))
+    {
+        return Err(GaalError::Internal(format!(
+            "index collision for Claude child {session_id}"
+        )));
+    }
     if discovered_engine == "codex" {
         use crate::discovery::codex::rollout_uuid;
         return match (rollout_uuid(Path::new(existing_path)), rollout_uuid(discovered_path)) {
