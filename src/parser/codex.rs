@@ -958,6 +958,62 @@ fn whole_setup_block(text: &str) -> bool {
         .any(|(start, end)| text.starts_with(start) && text.ends_with(end))
 }
 
+/// Verify an old desktop import whose only "prompts" were setup injections.
+/// Re-read only this rare migration candidate. Never retain prompt bodies in
+/// the source checkpoint, and reject any record outside the observed shape.
+pub(crate) fn matches_legacy_setup(
+    mut reader: impl BufRead,
+    thread: &str,
+    decoded_len: i64,
+    prompts: &[(String, String)],
+) -> std::io::Result<bool> {
+    let mut line = String::new();
+    let mut bytes = 0;
+    let mut prompts = prompts.iter();
+    let mut saw_header = false;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        bytes += n as i64;
+        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+            return Ok(false);
+        };
+        let payload = &record["payload"];
+        if !saw_header {
+            if record["type"] != "session_meta" || payload["id"] != thread {
+                return Ok(false);
+            }
+            saw_header = true;
+            continue;
+        }
+        if record["type"] != "response_item" || payload["type"] != "message" {
+            return Ok(false);
+        }
+        if payload["role"] == "developer" {
+            continue;
+        }
+        let Some((ts, text)) = prompts.next() else {
+            return Ok(false);
+        };
+        let Some([block]) = payload["content"].as_array().map(Vec::as_slice) else {
+            return Ok(false);
+        };
+        if payload["role"] != "user"
+            || record["timestamp"].as_str() != Some(ts.as_str())
+            || block["type"] != "input_text"
+            || block["text"].as_str() != Some(text.as_str())
+            || !whole_setup_block(text)
+            || response_message_text(&record, true).is_some()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(saw_header && bytes == decoded_len && prompts.next().is_none())
+}
+
 fn response_message_text(record: &Value, user: bool) -> Option<String> {
     let blocks = record.pointer("/payload/content")?.as_array()?;
     let kinds = record

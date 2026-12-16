@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Recognize verified legacy desktop setup blocks when migrating empty chats.
+  Continue to reject incomplete replacements that would lose evidence.
+
 - Read current and archived Codex rollouts, including streamed Zstandard files.
   Keep native command outcomes and per-turn model and effort evidence across
   resumes. Exclude inherited child history and duplicate tool mirrors.

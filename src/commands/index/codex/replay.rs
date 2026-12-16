@@ -281,6 +281,59 @@ fn checkpoint(
     }))
 }
 
+/// Before the source checkpoint existed, Codex setup blocks could be stored
+/// as user turns. Never let an empty replacement erase any other evidence.
+fn only_legacy_setup(conn: &Connection, discovered: &DiscoveredSession) -> Result<bool, GaalError> {
+    let id = &discovered.id;
+    let Some(thread) = super::rollout_uuid(&discovered.path) else {
+        return Ok(false);
+    };
+    if super::get_meta(conn, &super::source_key(id))?.is_some() {
+        return Ok(false);
+    }
+    let Some(old) = super::get_session(conn, id)? else {
+        return Ok(false);
+    };
+    if old.total_turns <= 0
+        || old.total_tools != 0
+        || old.total_input_tokens != 0
+        || old.total_output_tokens != 0
+        || old.reasoning_tokens != 0
+        || old.cache_read_tokens != 0
+        || old.cache_creation_tokens != 0
+        || old.peak_context != 0
+        || conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM codex_turns WHERE session_id=?1)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT ts, detail, turn_number, fact_type='user_prompt' AND subject IS NULL
+            AND detail IS NOT NULL AND exit_code IS NULL AND success IS NULL
+         FROM facts WHERE session_id=?1 ORDER BY id",
+    )?;
+    let mut rows = stmt.query([id])?;
+    let mut prompts = Vec::new();
+    while let Some(row) = rows.next()? {
+        if !row.get::<_, bool>(3)?
+            || row.get::<_, Option<i64>>(2)? != Some(prompts.len() as i64 + 1)
+        {
+            return Ok(false);
+        }
+        prompts.push((row.get(0)?, row.get(1)?));
+    }
+    Ok(prompts.len() as i64 == old.total_turns
+        && crate::parser::codex::matches_legacy_setup(
+            open_jsonl(&discovered.path)?,
+            thread,
+            old.last_indexed_offset,
+            &prompts,
+        )?)
+}
+
 pub(super) fn read(
     conn: &Connection,
     discovered: &DiscoveredSession,
@@ -398,7 +451,11 @@ pub(super) fn read(
             ],
             |row| row.get(0),
         )?;
-        if loses_evidence {
+        if loses_evidence
+            && !(no_conversation
+                && end == discovered.file_size
+                && only_legacy_setup(conn, discovered)?)
+        {
             return Err(GaalError::ParseError(format!(
                 "incomplete Codex source for {} would lose indexed evidence",
                 discovered.id

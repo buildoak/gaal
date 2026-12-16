@@ -1429,3 +1429,73 @@ fn codex_usage_does_not_quote_another_engines_price() {
     assert_eq!(other["sessions"], 1);
     assert!(other["estimated_cost_usd"].is_number());
 }
+
+/// Older desktop imports counted injected setup as two actual prompts. An
+/// archive move changes the physical offset but preserves the original JSONL.
+fn legacy_setup_profile() -> Profile {
+    let p = Profile::new();
+    let setup = [
+        "# AGENTS.md instructions for /example\n<INSTRUCTIONS>\nlocal rules\n</INSTRUCTIONS>",
+        "<environment_context>\n  <cwd>/example</cwd>\n</environment_context>",
+    ];
+    let mut source = header(ROOT);
+    for text in setup {
+        source += &record(
+            "response_item",
+            json!({"type":"message","role":"user","content":[{"type":"input_text","text":text}]}),
+        );
+    }
+    let path = p.path(ROOT);
+    fs::write(
+        path.with_extension("jsonl.zst"),
+        zstd::encode_all(source.as_bytes(), 1).unwrap(),
+    )
+    .unwrap();
+    p.backfill(&[]);
+    let db = p.db();
+    db.execute("DELETE FROM meta WHERE key='codex:source:0000a001'", [])
+        .unwrap();
+    db.execute(
+        "UPDATE sessions SET jsonl_path=?1, total_turns=2, last_indexed_offset=?2 WHERE id=?3",
+        rusqlite::params![path.to_str().unwrap(), source.len(), SHORT],
+    )
+    .unwrap();
+    for (i, text) in setup.iter().enumerate() {
+        db.execute("INSERT INTO facts (session_id,ts,turn_number,fact_type,detail) VALUES (?1,?2,?3,'user_prompt',?4)",
+            rusqlite::params![SHORT,TS,i+1,text]).unwrap();
+    }
+    p
+}
+
+#[test]
+fn compressed_legacy_setup_only_import_recovers_exact_injected_prompts() {
+    let p = legacy_setup_profile();
+    assert_eq!(p.backfill(&["--force"])["indexed"], 1);
+    assert_eq!(p.count("SELECT total_turns FROM sessions"), 0);
+    assert_eq!(p.count("SELECT count(*) FROM facts"), 0);
+    assert_eq!(
+        p.count("SELECT count(*) FROM meta WHERE key='codex:source:0000a001'"),
+        1
+    );
+    assert_eq!(p.backfill(&[])["indexed"], 0);
+}
+
+#[test]
+fn legacy_setup_migration_rejects_any_evidence_mismatch() {
+    for change in [
+        "UPDATE facts SET detail='actual user task' WHERE turn_number=2",
+        "UPDATE facts SET detail='<environment_context>different</environment_context>' WHERE turn_number=2",
+        "UPDATE facts SET fact_type='command' WHERE turn_number=2",
+        "UPDATE sessions SET last_indexed_offset=last_indexed_offset+1",
+        "UPDATE sessions SET total_input_tokens=10",
+        "UPDATE sessions SET total_tools=1",
+        "DELETE FROM facts WHERE turn_number=1",
+        "UPDATE sessions SET total_turns=3",
+    ] {
+        let p = legacy_setup_profile();
+        p.db().execute(change, []).unwrap();
+        let before = normalized(&p);
+        assert_failed(p.run(&["index","backfill","--engine","codex","--force"]),"would lose indexed evidence");
+        assert_eq!(normalized(&p), before, "{change}");
+    }
+}

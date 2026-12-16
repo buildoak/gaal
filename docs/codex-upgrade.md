@@ -54,6 +54,13 @@ unrelated engines and pruned cutoffs. An unfinished force pass retains its
 repair intent. Rerun the same scoped command after resolving a failed source.
 A pending search refresh blocks search with exit 10 until publication finishes.
 
+Some older desktop imports counted injected instructions and environment
+blocks as user prompts. A setup-only rollout can replace those legacy facts
+when the full thread ID, decoded length, prompt order, timestamps and text
+match exactly. Evidence of a task, tool, token usage or native turn keeps the
+replacement guard in force. Retain the previous snapshot and investigate any
+mismatch before trying another repair.
+
 ## Consumer compatibility
 
 Check any downstream reader of `inspect --tokens` and `ls --aggregate`.
