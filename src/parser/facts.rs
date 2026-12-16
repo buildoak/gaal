@@ -12,7 +12,7 @@ use crate::model::Fact;
 use serde_json::Value;
 
 use super::common::{
-    is_git_command, parse_exit_code, resolve_started_at, tool_call_fact, truncate,
+    is_git_command, parse_exit_code, resolve_started_at, shell_fact, tool_call_fact, truncate,
 };
 use super::event::{ContentBlock, EventKind, SessionEvent};
 use super::types::{Engine, ParsedSession, SessionMeta};
@@ -70,6 +70,31 @@ fn command_success(
         .or_else(|| is_error.then_some(false))
 }
 
+fn execution_success(status: &str, exit_code: Option<i32>) -> Option<bool> {
+    // Either failure signal takes precedence. A missing exit alone does not
+    // imply success, and arbitrary future statuses remain visible as unknown.
+    let status = status.to_ascii_lowercase();
+    if exit_code.is_some_and(|code| code != 0)
+        || matches!(
+            status.as_str(),
+            "failed"
+                | "declined"
+                | "cancelled"
+                | "canceled"
+                | "interrupted"
+                | "aborted"
+                | "timed_out"
+                | "timeout"
+        )
+    {
+        Some(false)
+    } else if exit_code == Some(0) || status == "completed" {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 /// Convert a canonical event stream into a `ParsedSession`.
 ///
 /// Replicates all fact-construction behaviour previously spread across
@@ -86,6 +111,17 @@ pub fn extract_parsed_session(
     events: &[SessionEvent],
     engine: Engine,
     path: &Path,
+) -> ParsedSession {
+    extract_session_with_turn_offset(events, engine, path, 0)
+}
+
+/// Replay a suffix in its original prompt-number coordinate system.
+/// Native executions without a prompt stay unnumbered.
+pub(crate) fn extract_session_with_turn_offset(
+    events: &[SessionEvent],
+    engine: Engine,
+    path: &Path,
+    initial_turns: i32,
 ) -> ParsedSession {
     // -- Metadata accumulators --
     let mut session_id: Option<String> = None;
@@ -108,13 +144,17 @@ pub fn extract_parsed_session(
     let mut reasoning_tokens = 0i64;
     let mut peak_context = 0i64;
     let mut total_tools = 0i32;
-    let mut total_turns = 0i32;
+    let mut total_turns = initial_turns;
     let mut usage_keys_seen: HashSet<String> = HashSet::new();
     let mut error_keys_seen: HashSet<String> = HashSet::new();
 
     // -- Facts --
     let mut facts: Vec<Fact> = Vec::new();
     let mut tool_state_by_id: HashMap<String, ToolCallState> = HashMap::new();
+    let mut codex_turns = Vec::new();
+    let mut codex_turn_indices: HashMap<&str, usize> = HashMap::new();
+    let mut prompt_numbers: HashMap<&str, i32> = HashMap::new();
+    let mut current_native_turn: Option<&str> = None;
 
     for event in events {
         // Track timestamps.
@@ -126,6 +166,12 @@ pub fn extract_parsed_session(
         }
 
         let ts_str = event.timestamp.clone().unwrap_or_default();
+        // A native task can have tools or replies without a user question.
+        // Never assign those actions to a prompt from a different task.
+        let prompt_for = |id: Option<&str>| match id {
+            Some(id) => prompt_numbers.get(id).copied(),
+            None => (total_turns > 0).then_some(total_turns),
+        };
 
         match &event.kind {
             // ── Meta ──────────────────────────────────────────────
@@ -161,6 +207,18 @@ pub fn extract_parsed_session(
                 }
             }
 
+            EventKind::CodexTurn(turn) => {
+                current_native_turn = Some(&turn.turn_id);
+                if let Some(&idx) = codex_turn_indices.get(turn.turn_id.as_str()) {
+                    // The parser merges task_started and turn_context without
+                    // losing the original start time, including after compaction.
+                    codex_turns[idx] = turn.clone();
+                } else {
+                    codex_turn_indices.insert(&turn.turn_id, codex_turns.len());
+                    codex_turns.push(turn.clone());
+                }
+            }
+
             // ── Usage ─────────────────────────────────────────────
             EventKind::Usage {
                 input_tokens,
@@ -192,6 +250,9 @@ pub fn extract_parsed_session(
             // ── User message ──────────────────────────────────────
             EventKind::UserMessage { content } => {
                 total_turns += 1;
+                if let Some(native) = current_native_turn {
+                    prompt_numbers.insert(native, total_turns);
+                }
                 let turn_number = Some(total_turns);
 
                 // Extract first text block as user prompt.
@@ -205,6 +266,7 @@ pub fn extract_parsed_session(
 
                 if let Some(prompt) = prompt_text {
                     facts.push(Fact {
+                        execution: None,
                         id: None,
                         session_id: String::new(),
                         ts: ts_str.clone(),
@@ -247,11 +309,7 @@ pub fn extract_parsed_session(
                 model: msg_model,
                 ..
             } => {
-                let turn_number = if total_turns > 0 {
-                    Some(total_turns)
-                } else {
-                    None
-                };
+                let turn_number = prompt_for(current_native_turn);
 
                 // Pick up model from assistant message if not yet known.
                 if model.is_none() {
@@ -265,6 +323,7 @@ pub fn extract_parsed_session(
                             let trimmed = text.trim();
                             if !trimmed.is_empty() {
                                 facts.push(Fact {
+                                    execution: None,
                                     id: None,
                                     session_id: String::new(),
                                     ts: ts_str.clone(),
@@ -302,6 +361,7 @@ pub fn extract_parsed_session(
                                     if let Some(cmd) = call_fact.detail.clone() {
                                         if is_git_command(&cmd) {
                                             facts.push(Fact {
+                                                execution: None,
                                                 id: None,
                                                 session_id: String::new(),
                                                 ts: ts_str.clone(),
@@ -332,14 +392,55 @@ pub fn extract_parsed_session(
                 }
             }
 
+            EventKind::CommandExecution {
+                command,
+                exit_code,
+                execution,
+            } => {
+                let turn_number = prompt_for(execution.turn_id.as_deref());
+                let mut fact = shell_fact(Some(command.clone()), ts_str, turn_number);
+                fact.exit_code = *exit_code;
+                fact.success = execution_success(&execution.status, *exit_code);
+                if is_git_command(command) {
+                    facts.push(Fact {
+                        fact_type: FactType::GitOp,
+                        ..fact.clone()
+                    });
+                }
+                let error = (fact.success == Some(false)).then(|| Fact {
+                    fact_type: FactType::Error,
+                    detail: Some(match exit_code {
+                        Some(code) => format!("{} (exit {code}): {command}", execution.status),
+                        None => format!("{}: {command}", execution.status),
+                    }),
+                    ..fact.clone()
+                });
+                // Only the command owns the execution identity. Derived git
+                // and error facts carry the same outcome without process I/O.
+                fact.execution = Some(execution.clone());
+                facts.push(fact);
+                if let Some(error) = error {
+                    facts.push(error);
+                }
+            }
+
+            EventKind::ObservedTool(tool, turn_id) => {
+                if let Some(mut fact) = tool_call_fact(
+                    &tool.name,
+                    &tool.input,
+                    ts_str,
+                    prompt_for(turn_id.as_deref()),
+                ) {
+                    fact.success = Some(true);
+                    facts.push(fact);
+                }
+            }
+            EventKind::ToolCallMirror => total_tools += 1,
+
             // ── Tool use ──────────────────────────────────────────
             EventKind::ToolUse(tool_use) => {
                 total_tools += 1;
-                let turn_number = if total_turns > 0 {
-                    Some(total_turns)
-                } else {
-                    None
-                };
+                let turn_number = prompt_for(current_native_turn);
 
                 let fact =
                     tool_call_fact(&tool_use.name, &tool_use.input, ts_str.clone(), turn_number);
@@ -357,6 +458,7 @@ pub fn extract_parsed_session(
                         if let Some(cmd) = call_fact.detail.clone() {
                             if is_git_command(&cmd) {
                                 facts.push(Fact {
+                                    execution: None,
                                     id: None,
                                     session_id: String::new(),
                                     ts: ts_str.clone(),
@@ -391,11 +493,7 @@ pub fn extract_parsed_session(
                 tool_name: fallback_tool_name,
                 tool_input: fallback_tool_input,
             } => {
-                let turn_number = if total_turns > 0 {
-                    Some(total_turns)
-                } else {
-                    None
-                };
+                let turn_number = prompt_for(current_native_turn);
                 let parsed_exit_code = parse_exit_code(output_text.as_deref().unwrap_or_default());
                 let (explicit_exit_code, explicit_success) =
                     explicit_result_status(fallback_tool_input.as_ref());
@@ -453,6 +551,7 @@ pub fn extract_parsed_session(
                     };
                     if error_keys_seen.insert(error_key) {
                         facts.push(Fact {
+                            execution: None,
                             id: None,
                             session_id: String::new(),
                             ts: ts_str.clone(),
@@ -495,12 +594,8 @@ pub fn extract_parsed_session(
     }
 
     // -- Resolve session ID --
-    let fallback_id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unknown")
-        .to_string();
-    let resolved_id = session_id.unwrap_or(fallback_id);
+    let resolved_id =
+        session_id.unwrap_or_else(|| crate::parser::common::fallback_session_id(path, engine));
 
     // Backfill session_id on all facts.
     for fact in &mut facts {
@@ -521,6 +616,7 @@ pub fn extract_parsed_session(
             agent_nickname,
         },
         facts,
+        codex_turns,
         total_input_tokens,
         total_output_tokens,
         cache_read_tokens,

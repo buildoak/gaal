@@ -59,6 +59,12 @@ pub struct CommandEntry {
     /// Command exit code, when known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// Known result, omitted when the trace does not establish an outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success: Option<bool>,
+    /// Native execution details when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<super::fact::ExecutionMeta>,
     /// Timestamp of command execution.
     pub ts: String,
 }

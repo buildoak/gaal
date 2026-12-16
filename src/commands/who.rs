@@ -5,7 +5,9 @@ use clap::Args;
 use serde::Serialize;
 
 use crate::db::open_db_readonly;
-use crate::db::queries::{get_session, query_who, FactType, WhoFilter, WhoResult};
+use crate::db::queries::{
+    get_session, query_who_matching, FactType, WhoCandidate, WhoFilter, WhoResult,
+};
 use crate::error::GaalError;
 use crate::output::human::{format_timestamp, print_table_with_kinds, ColumnKind};
 use crate::output::json::print_json;
@@ -13,9 +15,9 @@ use crate::output::json::print_json;
 /// CLI arguments for `gaal who`.
 #[derive(Debug, Clone, Args)]
 pub struct WhoArgs {
-    /// Inverted query verb: read, wrote, ran, touched, changed, deleted.
+    /// Attribution verb: read, wrote, ran, touched, changed, installed, deleted.
     pub verb: String,
-    /// Optional query target (file path, command fragment, package, etc.).
+    /// Path, package, or program name. Use command-field search for arguments.
     pub target: Option<String>,
     /// Lower time bound (duration like `7d` or absolute timestamp/date).
     #[arg(long, default_value = "7d")]
@@ -26,7 +28,7 @@ pub struct WhoArgs {
     /// Restrict to sessions where cwd contains this value.
     #[arg(long)]
     pub cwd: Option<String>,
-    /// Restrict to one engine (`claude` or `codex`).
+    /// Restrict to one engine.
     #[arg(long)]
     pub engine: Option<String>,
     /// Restrict to one session tag.
@@ -35,7 +37,7 @@ pub struct WhoArgs {
     /// Restrict to failed facts (`exit_code != 0` or `success = false`).
     #[arg(long)]
     pub failed: bool,
-    /// Maximum number of matching rows to return.
+    /// Maximum matching facts before grouping (positive).
     #[arg(long, default_value_t = 10)]
     pub limit: i64,
     /// Print human-readable table output instead of JSON.
@@ -47,10 +49,8 @@ pub struct WhoArgs {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 enum MatchMode {
     Subject,
-    Detail,
     /// Match against extracted command names from shell pipelines, not the full detail.
     CommandName,
     SubjectOrDetail,
@@ -72,6 +72,10 @@ struct WhoRow {
     fact_type: String,
     subject: Option<String>,
     detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    success: Option<bool>,
     session_headline: Option<String>,
     session_type: String,
     parent_id: Option<String>,
@@ -91,6 +95,8 @@ impl From<WhoResult> for WhoRow {
             fact_type: value.fact_type,
             subject,
             detail: value.detail,
+            exit_code: value.exit_code,
+            success: value.success,
             session_headline: value.session_headline,
             session_type: value.session_type,
             parent_id: value.parent_id,
@@ -136,14 +142,26 @@ pub fn run(args: WhoArgs) -> Result<(), GaalError> {
     let spec = verb_spec(&verb)?;
     let note = verb_note(&verb);
     let full = args.full;
-    let limit = args.limit.max(1);
-    let query_limit = limit.saturating_mul(8);
+    if args.limit <= 0 {
+        return Err(GaalError::ParseError(
+            "--limit must be at least 1".to_string(),
+        ));
+    }
     let target = args
         .target
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
+    if spec.mode == MatchMode::CommandName
+        && target
+            .as_deref()
+            .is_some_and(|t| t.contains(char::is_whitespace) && !t.contains('/'))
+    {
+        return Err(GaalError::ParseError(
+            r#"who ran expects a program name. Try gaal who ran cargo or gaal search --field commands '"cargo test"' for arguments"#.to_string(),
+        ));
+    }
     let is_folder_target = target.as_deref().is_some_and(|value| value.ends_with('/'));
     let since = normalize_since(&args.since)?;
     let before = args.before.as_deref().map(normalize_before).transpose()?;
@@ -167,20 +185,13 @@ pub fn run(args: WhoArgs) -> Result<(), GaalError> {
         engine: args.engine,
         tag: args.tag,
         failed_only: args.failed,
-        limit: Some(query_limit),
+        limit: Some(args.limit),
     };
 
-    let rows = query_who(&conn, &filter)?;
-    let filtered: Vec<WhoResult> = rows
-        .into_iter()
-        .filter(|row| matches_verb(row, spec.mode, target.as_deref(), is_folder_target))
-        .collect();
-    let total_matches = filtered.len();
-    let matches: Vec<WhoRow> = filtered
-        .into_iter()
-        .take(limit as usize)
-        .map(WhoRow::from)
-        .collect();
+    let (rows, total_matches) = query_who_matching(&conn, &filter, |row| {
+        matches_verb(row, spec.mode, target.as_deref(), is_folder_target)
+    })?;
+    let matches: Vec<WhoRow> = rows.into_iter().map(WhoRow::from).collect();
     if matches.is_empty() {
         return Err(GaalError::NoResults);
     }
@@ -292,7 +303,7 @@ fn verb_spec(verb: &str) -> Result<VerbSpec, GaalError> {
         },
         _ => {
             return Err(GaalError::ParseError(format!(
-                "invalid who verb: {verb} (expected: read|wrote|ran|touched|changed|deleted)"
+                "invalid who verb: {verb} (expected: read|wrote|ran|touched|changed|installed|deleted)"
             )));
         }
     };
@@ -304,7 +315,7 @@ fn verb_note(verb: &str) -> &'static str {
     match verb {
         "wrote" => "Covers Write/Edit tool operations only. Files created via Bash commands may not appear.",
         "read" => "Covers Read tool operations only. Files read via cat/head in Bash may not appear.",
-        "ran" => "Matches command program names, not arguments.",
+        "ran" => "Matches program names in recorded commands. A script may skip individual branches.",
         _ => "",
     }
 }
@@ -312,195 +323,197 @@ fn verb_note(verb: &str) -> &'static str {
 /// Format the --since flag as a human-readable label like "last 7 days".
 fn format_since_label(since_raw: &str) -> String {
     let value = since_raw.trim();
-    if value.len() < 2 {
+    let Some((amount, unit)) = duration_parts(value) else {
         return format!("since {value}");
-    }
-    let (number, unit) = value.split_at(value.len().saturating_sub(1));
-    if let Ok(amount) = number.parse::<i64>() {
-        let unit_word = match unit {
-            "s" => {
-                if amount == 1 {
-                    "second"
-                } else {
-                    "seconds"
-                }
-            }
-            "m" => {
-                if amount == 1 {
-                    "minute"
-                } else {
-                    "minutes"
-                }
-            }
-            "h" => {
-                if amount == 1 {
-                    "hour"
-                } else {
-                    "hours"
-                }
-            }
-            "d" => {
-                if amount == 1 {
-                    "day"
-                } else {
-                    "days"
-                }
-            }
-            "w" => {
-                if amount == 1 {
-                    "week"
-                } else {
-                    "weeks"
-                }
-            }
-            _ => return format!("since {value}"),
-        };
-        return format!("last {amount} {unit_word}");
-    }
-    format!("since {value}")
+    };
+    let name = match unit {
+        "s" => "second",
+        "m" => "minute",
+        "h" => "hour",
+        "d" => "day",
+        "w" => "week",
+        _ => return format!("since {value}"),
+    };
+    let plural = if amount == 1 { "" } else { "s" };
+    format!("last {amount} {name}{plural}")
 }
 
-fn matches_verb(result: &WhoResult, mode: MatchMode, target: Option<&str>, folder: bool) -> bool {
+fn duration_parts(value: &str) -> Option<(i64, &str)> {
+    let (index, _) = value.char_indices().next_back()?;
+    let (number, unit) = value.split_at(index);
+    let amount = number.parse::<i64>().ok()?;
+    (amount >= 0).then_some((amount, unit))
+}
+
+fn matches_verb(
+    result: WhoCandidate<'_>,
+    mode: MatchMode,
+    target: Option<&str>,
+    folder: bool,
+) -> bool {
     match mode {
         MatchMode::Subject => target
-            .map(|value| subject_matches(result.subject.as_deref(), value, folder))
-            .unwrap_or(true),
-        MatchMode::Detail => target
-            .map(|value| contains_ci(result.detail.as_deref(), value))
+            .map(|value| subject_matches(result.subject, value, folder))
             .unwrap_or(true),
         MatchMode::CommandName => target
-            .map(|value| command_name_matches(result.detail.as_deref(), value))
+            .map(|value| command_name_matches(result.detail.or(result.subject), value))
             .unwrap_or(true),
         MatchMode::SubjectOrDetail => target
             .map(|value| {
-                subject_matches(result.subject.as_deref(), value, folder)
-                    || contains_ci(result.detail.as_deref(), value)
+                subject_matches(result.subject, value, folder) || contains_ci(result.detail, value)
             })
             .unwrap_or(true),
-        MatchMode::Installed => semantic_match(result.detail.as_deref(), target, "installed"),
+        MatchMode::Installed => semantic_match(result.detail, target, "installed"),
         MatchMode::Deleted => {
-            let semantic_deleted = semantic_match(result.detail.as_deref(), target, "deleted");
+            let semantic_deleted = semantic_match(result.detail, target, "deleted");
             let file_write_subject_match = result.fact_type == "file_write"
                 && target
-                    .map(|value| subject_matches(result.subject.as_deref(), value, folder))
+                    .map(|value| subject_matches(result.subject, value, folder))
                     .unwrap_or(false);
             semantic_deleted || file_write_subject_match
         }
     }
 }
 
-/// Match the target against command names extracted from a shell command string.
-///
-/// Splits the command on shell separators (`&&`, `||`, `|`, `;`) and matches
-/// the target against the first token (program name) of each segment. This
-/// avoids false positives from the target appearing as a file path argument
-/// in a long command.
+/// Lexical evidence only. A program in a conditional branch may never run.
 fn command_name_matches(detail: Option<&str>, target: &str) -> bool {
-    let Some(detail) = detail else {
-        return false;
-    };
-    let target_lower = target.to_ascii_lowercase();
-    for name in extract_command_names(detail) {
-        let name_lower = name.to_ascii_lowercase();
-        if name_lower.contains(&target_lower) {
+    let target = target.to_ascii_lowercase();
+    detail.is_some_and(|cmd| {
+        split_shell_segments(cmd)
+            .into_iter()
+            .any(|segment| program_matches(segment, &target, true))
+    })
+}
+
+/// Recognize common wrapper chains, such as
+/// sudo -u build env NAME='two words' /usr/bin/cargo test.
+fn program_matches(segment: &str, target: &str, allow_shell: bool) -> bool {
+    let mut unquoted = unquoted_chars();
+    let mut words = segment
+        .split(move |c: char| unquoted(c) && c.is_whitespace())
+        .map(|w| w.trim_start_matches("\\\n"))
+        .filter(|w| !w.is_empty());
+    let mut wrapper = "";
+    while let Some(raw) = words.next() {
+        let token = raw.trim_matches(['\'', '"']);
+        if !wrapper.is_empty() && token.starts_with('-') {
+            if wrapper == "command" && matches!(token, "-v" | "-V") {
+                return false; // A path lookup does not invoke the target.
+            }
+            if matches!(
+                token,
+                "-u" | "--user" | "--unset" | "-g" | "--group" | "-C" | "--chdir"
+            ) {
+                words.next();
+            }
+            continue;
+        }
+        if token.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }) || matches!(
+            raw,
+            "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "{"
+        ) {
+            continue;
+        }
+        let program = token.rsplit('/').next().unwrap_or(token);
+        if matches!(
+            program,
+            "env" | "sudo" | "nohup" | "time" | "exec" | "command"
+        ) {
+            wrapper = program;
+            continue;
+        }
+        let name = if target.contains('/') { token } else { program };
+        if name.to_ascii_lowercase().contains(target) {
             return true;
         }
+        // Older traces may still carry a shell invocation. Inspect one
+        // explicit script argument, never the trailing positional arguments.
+        if allow_shell
+            && matches!(program, "sh" | "bash" | "zsh" | "ksh" | "dash")
+            && matches!(words.next(), Some("-c" | "-lc" | "-cl"))
+        {
+            if let Some(script) = words.next() {
+                return split_shell_segments(script.trim_matches(['\'', '"']))
+                    .into_iter()
+                    .any(|part| program_matches(part, target, false));
+            }
+        }
+        return false;
     }
     false
 }
 
-/// Extract program names from a shell command string.
-///
-/// Splits on `&&`, `||`, `|`, `;` then takes the first non-variable-assignment
-/// token from each segment. Handles common patterns like:
-/// - `cd /path && cargo build --release`  → ["cd", "cargo"]
-/// - `FOO=bar baz --flag`                 → ["baz"]
-/// - `rg -n pattern | head -5`            → ["rg", "head"]
-fn extract_command_names(cmd: &str) -> Vec<&str> {
-    let mut names = Vec::new();
-    // Split on shell operators. Use a simple char-scanning approach.
-    for segment in split_shell_segments(cmd) {
-        let trimmed = segment.trim();
-        if trimmed.is_empty() {
-            continue;
+/// Return true only for characters outside quotes and escapes. The same
+/// rules apply to command separators and to whitespace within each segment.
+fn unquoted_chars() -> impl FnMut(char) -> bool {
+    let mut quote = None;
+    let mut escaped = false;
+    move |c| {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() && matches!(c, '\'' | '"') {
+            quote = Some(c);
+        } else {
+            return quote.is_none();
         }
-        // Skip leading variable assignments (VAR=value) and env prefixes
-        let mut tokens = trimmed.split_whitespace();
-        loop {
-            let Some(tok) = tokens.next() else {
-                break;
-            };
-            // Skip variable assignments like FOO=bar
-            if tok.contains('=') && !tok.starts_with('-') && !tok.starts_with('/') {
-                continue;
-            }
-            // Skip common shell builtins that wrap another command
-            if tok == "env" || tok == "sudo" || tok == "nohup" || tok == "time" || tok == "exec" {
-                continue;
-            }
-            // This is the program name — strip any path prefix
-            let program = tok.rsplit('/').next().unwrap_or(tok);
-            names.push(program);
-            break;
-        }
+        false
     }
-    names
 }
 
-/// Split a command string on shell separators: `&&`, `||`, `|`, `;`.
+/// Split common shell pipelines and multiline scripts. Skip comments and
+/// literal here-document bodies, which often contain example commands.
 fn split_shell_segments(cmd: &str) -> Vec<&str> {
     let mut segments = Vec::new();
+    let mut unquoted = unquoted_chars();
+    let mut here_docs = Vec::new();
     let mut start = 0;
-    let bytes = cmd.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    // Track quote state to avoid splitting inside strings
-    let mut in_single_quote = false;
-    let mut in_double_quote = false;
-
-    while i < len {
-        let b = bytes[i];
-        if b == b'\'' && !in_double_quote {
-            in_single_quote = !in_single_quote;
-            i += 1;
+    for (i, ch) in cmd.char_indices() {
+        if i < start || !unquoted(ch) {
             continue;
         }
-        if b == b'"' && !in_single_quote {
-            in_double_quote = !in_double_quote;
-            i += 1;
-            continue;
-        }
-        if in_single_quote || in_double_quote {
-            i += 1;
-            continue;
-        }
-
-        if b == b';' {
+        if ch == '#' && (i == start || cmd[..i].ends_with(char::is_whitespace)) {
             segments.push(&cmd[start..i]);
-            start = i + 1;
-            i += 1;
-        } else if b == b'|' {
-            if i + 1 < len && bytes[i + 1] == b'|' {
-                // ||
-                segments.push(&cmd[start..i]);
-                start = i + 2;
-                i += 2;
-            } else {
-                // |
-                segments.push(&cmd[start..i]);
-                start = i + 1;
-                i += 1;
+            start = cmd[i..].find('\n').map_or(cmd.len(), |pos| i + pos);
+            continue;
+        }
+        if ch == '<' && cmd[i..].starts_with("<<") && !cmd[..i].ends_with('<') {
+            let suffix = &cmd[i + 2..];
+            let marker = suffix
+                .strip_prefix('-')
+                .unwrap_or(suffix)
+                .trim_start_matches([' ', '\t'])
+                .split([' ', '\t', '\n', ';', '|', '&', '<', '>'])
+                .next()
+                .unwrap_or("")
+                .trim_matches(['\'', '"']);
+            if !marker.is_empty() {
+                here_docs.push(marker);
             }
-        } else if b == b'&' && i + 1 < len && bytes[i + 1] == b'&' {
-            // &&
-            segments.push(&cmd[start..i]);
-            start = i + 2;
-            i += 2;
-        } else {
-            i += 1;
+            continue;
+        }
+        if !matches!(ch, ';' | '|' | '&' | '\n') || (ch == '&' && cmd[..i].ends_with(['>', '<'])) {
+            continue;
+        }
+        segments.push(&cmd[start..i]);
+        start = i + 1;
+        if ch == '\n' {
+            for marker in here_docs.drain(..) {
+                for line in cmd[start..].split_inclusive('\n') {
+                    start += line.len();
+                    if line.trim_start_matches('\t').trim_end_matches(['\n', '\r']) == marker {
+                        break;
+                    }
+                }
+            }
         }
     }
-    if start < len {
+    if start < cmd.len() {
         segments.push(&cmd[start..]);
     }
     segments
@@ -523,7 +536,7 @@ fn subject_matches(subject: Option<&str>, target: &str, folder: bool) -> bool {
         return false;
     };
     if folder {
-        starts_with_ci(subject, target)
+        starts_with_ci(normalize_subject(subject), target)
     } else {
         contains_ci(Some(subject), target)
     }
@@ -587,10 +600,8 @@ fn group_by_session(rows: &[WhoRow]) -> Vec<WhoSummaryRow> {
             order.push(row.session_id.clone());
         }
         entry.fact_count += 1;
-        // Update latest_ts if this fact is newer
-        if row.ts > entry.latest_ts {
-            entry.latest_ts = row.ts.clone();
-        }
+        // Already sorted by UTC instant. Comparing display timestamps as text
+        // would misorder facts with different timezone offsets.
         // Collect unique subjects, truncated to filename
         if let Some(ref subj) = row.subject {
             let short = truncate_to_filename(subj);
@@ -817,15 +828,7 @@ fn normalize_bound(raw: &str, kind: BoundKind) -> Result<String, GaalError> {
 }
 
 fn parse_relative(value: &str) -> Option<String> {
-    if value.len() < 2 {
-        return None;
-    }
-    let (number, unit) = value.split_at(value.len().saturating_sub(1));
-    let amount = number.parse::<i64>().ok()?;
-    if amount < 0 {
-        return None;
-    }
-
+    let (amount, unit) = duration_parts(value)?;
     let duration = match unit {
         "s" => chrono::TimeDelta::try_seconds(amount)?,
         "m" => chrono::TimeDelta::try_minutes(amount)?,
@@ -834,7 +837,7 @@ fn parse_relative(value: &str) -> Option<String> {
         "w" => chrono::TimeDelta::try_weeks(amount)?,
         _ => return None,
     };
-    Some((Utc::now() - duration).to_rfc3339())
+    Some(Utc::now().checked_sub_signed(duration)?.to_rfc3339())
 }
 
 fn parse_absolute(value: &str, kind: BoundKind) -> Result<String, GaalError> {
@@ -845,7 +848,7 @@ fn parse_absolute(value: &str, kind: BoundKind) -> Result<String, GaalError> {
     if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
         let dt = match kind {
             BoundKind::Since => date.and_hms_opt(0, 0, 0),
-            BoundKind::Before => date.and_hms_opt(23, 59, 59),
+            BoundKind::Before => date.and_hms_nano_opt(23, 59, 59, 999_999_999),
         }
         .ok_or_else(|| GaalError::ParseError(format!("invalid date: {value}")))?;
         return Ok(Utc.from_utc_datetime(&dt).to_rfc3339());

@@ -1,20 +1,21 @@
-use std::collections::HashSet;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::anyhow;
 use chrono::{DateTime, NaiveDate, Utc};
 use clap::{Args, ValueEnum};
 use rusqlite::{named_params, Connection};
 use serde::Serialize;
-use tantivy::collector::TopDocs;
-use tantivy::query::{BooleanQuery, Occur, Query, QueryParser, TermQuery};
+use tantivy::query::{
+    BooleanQuery, ConstScoreQuery, EnableScoring, Occur, Query, QueryParser, TermSetQuery,
+};
 use tantivy::schema::{
-    Field, IndexRecordOption, Schema, SchemaBuilder, TantivyDocument, Value, INDEXED, STORED,
-    STRING, TEXT,
+    Field, Schema, SchemaBuilder, TantivyDocument, Value, FAST, INDEXED, STORED, STRING, TEXT,
 };
 use tantivy::snippet::SnippetGenerator;
-use tantivy::{doc, Index, ReloadPolicy, Term};
+use tantivy::{doc, DocAddress, Index, ReloadPolicy, Searcher, Term, TERMINATED};
 
 use crate::config::gaal_home;
 use crate::db::open_db_readonly;
@@ -42,8 +43,8 @@ pub struct SearchArgs {
     /// Context amount used to size search snippets.
     #[arg(long, default_value_t = 2)]
     pub context: usize,
-    /// Maximum number of rows returned.
-    #[arg(long, default_value_t = 10)]
+    /// Maximum number of matching facts returned (positive).
+    #[arg(long, default_value_t = 20)]
     pub limit: usize,
     /// Human-readable output (otherwise JSON).
     #[arg(short = 'H', long = "human")]
@@ -102,6 +103,7 @@ struct SearchOutput {
     query_window: QueryWindow,
     shown: usize,
     total: usize,
+    skipped_invalid_timestamps: usize,
     results: Vec<SearchResult>,
 }
 
@@ -125,24 +127,42 @@ pub fn run(args: SearchArgs) -> Result<(), GaalError> {
         ));
     }
 
-    let conn = open_db_readonly()?;
+    validate_limit(args.limit)?;
     let since_bound = parse_since_bound(&args.since)?;
-    let fetch_limit = args.limit.max(1).saturating_mul(10);
-    let mut results =
-        search_facts_with_context(&args.query, args.field, fetch_limit, args.context)?;
-
-    if let Some(engine) = args.engine.as_deref() {
-        results.retain(|row| row.engine == engine);
+    let conn = open_db_readonly()?;
+    // SQLite commits facts before publishing the matching search snapshot.
+    // An interrupted build must never look like a trustworthy empty result.
+    let check_snapshot = || -> Result<(), GaalError> {
+        if crate::db::queries::table_exists(&conn, "meta")?
+            && crate::db::queries::get_meta(&conn, super::index::SEARCH_PENDING)?.is_some()
+        {
+            return Err(GaalError::SearchPending);
+        }
+        Ok(())
+    };
+    check_snapshot()?;
+    let sessions = args
+        .cwd
+        .as_deref()
+        .map(|cwd| session_ids_for_cwd(&conn, cwd))
+        .transpose()?;
+    let SearchMatches {
+        mut results,
+        total,
+        skipped_invalid_timestamps,
+    } = search_facts_with_context(
+        &args.query,
+        args.field,
+        args.limit,
+        args.context,
+        Some(&since_bound),
+        args.engine.as_deref(),
+        sessions,
+    )?;
+    check_snapshot()?;
+    if args.human && skipped_invalid_timestamps > 0 {
+        eprintln!("Skipped {skipped_invalid_timestamps} matching facts with invalid timestamps.");
     }
-
-    if let Some(cwd) = args.cwd.as_deref() {
-        let allowed = session_ids_for_cwd(&conn, cwd)?;
-        results.retain(|row| allowed.contains(&row.session_id));
-    }
-
-    results.retain(|row| fact_is_after(&row.ts, &since_bound));
-    let total_matches = results.len();
-    results.truncate(args.limit.max(1));
     if results.is_empty() {
         return Err(GaalError::NoResults);
     }
@@ -152,6 +172,12 @@ pub fn run(args: SearchArgs) -> Result<(), GaalError> {
 
     if args.human {
         print_search_human(&conn, &results);
+        if results.len() < total {
+            eprintln!(
+                "Showing {} of {total} facts. Use --limit N for more.",
+                results.len()
+            );
+        }
         return Ok(());
     }
 
@@ -161,7 +187,8 @@ pub fn run(args: SearchArgs) -> Result<(), GaalError> {
             to: Utc::now().format("%Y-%m-%d").to_string(),
         },
         shown: results.len(),
-        total: total_matches,
+        total,
+        skipped_invalid_timestamps,
         results,
     };
     print_json(&payload).map_err(GaalError::from)
@@ -170,7 +197,11 @@ pub fn run(args: SearchArgs) -> Result<(), GaalError> {
 /// Rebuild the Tantivy search index from all indexed facts.
 pub fn build_search_index(conn: &Connection) -> Result<(), GaalError> {
     let index = open_or_create_index()?;
-    let fields = resolve_fields(&index.schema())?;
+    let schema = index.schema();
+    let fields = resolve_fields(&schema)?;
+    let seconds = schema.get_field("utc_seconds").map_err(map_tantivy_err)?;
+    let nanos = schema.get_field("utc_nanos").map_err(map_tantivy_err)?;
+    let fact_id = schema.get_field("fact_id").map_err(map_tantivy_err)?;
     let mut writer = index.writer(50_000_000).map_err(map_tantivy_err)?;
     writer.delete_all_documents().map_err(map_tantivy_err)?;
 
@@ -185,7 +216,8 @@ pub fn build_search_index(conn: &Connection) -> Result<(), GaalError> {
                 COALESCE(f.subject, ''),
                 COALESCE(f.detail, ''),
                 f.ts,
-                COALESCE(h.headline, '')
+                COALESCE(h.headline, ''),
+                f.id
             FROM facts f
             INNER JOIN sessions s ON s.id = f.session_id
             LEFT JOIN handoffs h ON h.session_id = f.session_id
@@ -204,6 +236,8 @@ pub fn build_search_index(conn: &Connection) -> Result<(), GaalError> {
         let detail: String = row.get(5).map_err(GaalError::from)?;
         let ts: String = row.get(6).map_err(GaalError::from)?;
         let session_headline: String = row.get(7).map_err(GaalError::from)?;
+        let id: i64 = row.get(8).map_err(GaalError::from)?;
+        let (utc_seconds, utc_nanos) = timestamp_key(&ts);
 
         writer
             .add_document(doc!(
@@ -214,12 +248,19 @@ pub fn build_search_index(conn: &Connection) -> Result<(), GaalError> {
                 fields.subject => subject,
                 fields.detail => detail,
                 fields.ts => ts,
-                fields.session_headline => session_headline
+                fields.session_headline => session_headline,
+                seconds => utc_seconds,
+                nanos => utc_nanos,
+                fact_id => id
             ))
             .map_err(map_tantivy_err)?;
     }
 
-    writer.commit().map_err(map_tantivy_err)?;
+    // Publish the new schema and all of its documents together. Before this
+    // commit, the sibling has a meta.json but must not shadow legacy results.
+    let mut commit = writer.prepare_commit().map_err(map_tantivy_err)?;
+    commit.set_payload(SEARCH_GENERATION);
+    commit.commit().map_err(map_tantivy_err)?;
     writer.wait_merging_threads().map_err(map_tantivy_err)?;
     Ok(())
 }
@@ -230,7 +271,23 @@ pub fn search_facts(
     field_filter: SearchField,
     limit: usize,
 ) -> Result<Vec<SearchResult>, GaalError> {
-    search_facts_with_context(query, field_filter, limit, 2)
+    Ok(search_facts_with_context(query, field_filter, limit, 2, None, None, None)?.results)
+}
+
+#[derive(Default)]
+struct SearchMatches {
+    results: Vec<SearchResult>,
+    total: usize,
+    skipped_invalid_timestamps: usize,
+}
+
+fn validate_limit(limit: usize) -> Result<(), GaalError> {
+    if limit == 0 {
+        return Err(GaalError::ParseError(
+            "--limit must be at least 1".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn search_facts_with_context(
@@ -238,16 +295,23 @@ fn search_facts_with_context(
     field_filter: SearchField,
     limit: usize,
     context: usize,
-) -> Result<Vec<SearchResult>, GaalError> {
+    since: Option<&DateTime<Utc>>,
+    engine: Option<&str>,
+    sessions: Option<HashSet<String>>,
+) -> Result<SearchMatches, GaalError> {
+    validate_limit(limit)?;
     if query.trim().is_empty() {
         return Err(GaalError::ParseError("query cannot be empty".to_string()));
     }
 
-    let index = open_existing_index()?;
+    let (index, fast) = open_existing_index()?;
+    if sessions.as_ref().is_some_and(HashSet::is_empty) {
+        return Ok(SearchMatches::default());
+    }
     let fields = resolve_fields(&index.schema())?;
     let reader = index
         .reader_builder()
-        .reload_policy(ReloadPolicy::OnCommitWithDelay)
+        .reload_policy(ReloadPolicy::Manual)
         .try_into()
         .map_err(map_tantivy_err)?;
     let searcher = reader.searcher();
@@ -260,28 +324,48 @@ fn search_facts_with_context(
     // partial results.
     let (parsed_query, _parse_errors) = parser.parse_query_lenient(query);
 
-    let combined_query =
-        combine_query_with_fact_filter(parsed_query, field_filter, fields.fact_type);
-    let top_docs = searcher
-        .search(combined_query.as_ref(), &TopDocs::with_limit(limit.max(1)))
-        .map_err(map_tantivy_err)?;
-
     let mut snippet_generator =
-        SnippetGenerator::create(&searcher, combined_query.as_ref(), fields.detail)
+        SnippetGenerator::create(&searcher, parsed_query.as_ref(), fields.detail)
             .map_err(map_tantivy_err)?;
-    snippet_generator.set_max_num_chars(snippet_chars(context));
+    let max_chars = snippet_chars(context);
+    snippet_generator.set_max_num_chars(max_chars);
 
-    let mut out = Vec::with_capacity(top_docs.len());
-    for (score, address) in top_docs {
+    // Eligibility must not change a text match's BM25 score.
+    let mut clauses = vec![(Occur::Must, parsed_query)];
+    if let Some(types) = field_filter.fact_types() {
+        clauses.push(filter_terms(
+            types
+                .iter()
+                .map(|t| Term::from_field_text(fields.fact_type, t)),
+        ));
+    }
+    if let Some(engine) = engine {
+        clauses.push(filter_terms([Term::from_field_text(fields.engine, engine)]));
+    }
+    if let Some(ids) = sessions {
+        clauses.push(filter_terms(
+            ids.iter()
+                .map(|id| Term::from_field_text(fields.session_id, id)),
+        ));
+    }
+    let query = BooleanQuery::new(clauses);
+    let lower = since.map(|ts| (ts.timestamp(), u64::from(ts.timestamp_subsec_nanos())));
+    let ranked = rank_matches(&searcher, &query, fields.ts, lower, limit, fast)?;
+    let mut out = Vec::with_capacity(ranked.hits.len());
+    for Reverse(RankedHit { score, address, .. }) in ranked.hits.into_sorted_vec() {
         let retrieved: TantivyDocument = searcher.doc(address).map_err(map_tantivy_err)?;
         let subject = doc_text(&retrieved, fields.subject);
-        let detail = doc_text(&retrieved, fields.detail);
+        let detail = doc_text(&retrieved, fields.detail).filter(|text| !text.trim().is_empty());
         let snippet = detail
             .as_deref()
             .map(|value| strip_html(&snippet_generator.snippet(value).to_html()))
             .filter(|value| !value.is_empty())
-            .or_else(|| detail.map(|value| truncate_chars(&value, snippet_chars(context))))
-            .or_else(|| subject.clone())
+            .or_else(|| {
+                detail
+                    .as_deref()
+                    .or(subject.as_deref())
+                    .map(|value| truncate_chars(value, max_chars))
+            })
             .unwrap_or_default();
 
         out.push(SearchResult {
@@ -299,41 +383,142 @@ fn search_facts_with_context(
         });
     }
 
-    Ok(out)
+    Ok(SearchMatches {
+        results: out,
+        total: ranked.total,
+        skipped_invalid_timestamps: ranked.skipped_invalid_timestamps,
+    })
 }
 
-fn combine_query_with_fact_filter(
-    base_query: Box<dyn Query>,
-    field_filter: SearchField,
-    fact_type_field: Field,
-) -> Box<dyn Query> {
-    let Some(types) = field_filter.fact_types() else {
-        return base_query;
-    };
+fn filter_terms(terms: impl IntoIterator<Item = Term>) -> (Occur, Box<dyn Query>) {
+    let filter = TermSetQuery::new(terms);
+    (
+        Occur::Must,
+        Box::new(ConstScoreQuery::new(Box::new(filter), 0.0)),
+    )
+}
 
-    let mut filter_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(types.len());
-    for value in types {
-        let term = Term::from_field_text(fact_type_field, value);
-        filter_clauses.push((
-            Occur::Should,
-            Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
-        ));
+type TimeKey = (i64, u64);
+const INVALID_TIME: TimeKey = (i64::MIN, 0);
+
+fn timestamp_key(ts: &str) -> TimeKey {
+    DateTime::parse_from_rfc3339(ts)
+        .map(|t| (t.timestamp(), u64::from(t.timestamp_subsec_nanos())))
+        .unwrap_or(INVALID_TIME)
+}
+
+struct RankedHit {
+    score: f32,
+    time: TimeKey,
+    fact_id: i64,
+    address: DocAddress,
+}
+
+impl Ord for RankedHit {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| self.time.cmp(&other.time))
+            .then_with(|| self.fact_id.cmp(&other.fact_id))
+            .then_with(|| self.address.cmp(&other.address))
     }
+}
+impl PartialOrd for RankedHit {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for RankedHit {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for RankedHit {}
 
-    let fact_type_query: Box<dyn Query> = if filter_clauses.len() == 1 {
-        filter_clauses
-            .into_iter()
-            .next()
-            .map(|(_, query)| query)
-            .unwrap_or_else(|| Box::new(BooleanQuery::new(Vec::new())))
-    } else {
-        Box::new(BooleanQuery::new(filter_clauses))
-    };
+#[derive(Default)]
+struct RankedMatches {
+    hits: BinaryHeap<Reverse<RankedHit>>,
+    total: usize,
+    skipped_invalid_timestamps: usize,
+}
 
-    Box::new(BooleanQuery::new(vec![
-        (Occur::Must, base_query),
-        (Occur::Must, fact_type_query),
-    ]))
+/// Evaluate the exact time predicate before ranking. One pass on one searcher
+/// counts every eligible document and keeps only the best 'limit' addresses.
+/// TopDocs alone has no stable tie break and cannot count filtered-out dates.
+fn rank_matches(
+    searcher: &Searcher,
+    query: &dyn Query,
+    ts_field: Field,
+    since: Option<TimeKey>,
+    limit: usize,
+    fast: bool,
+) -> Result<RankedMatches, GaalError> {
+    let weight = query
+        .weight(EnableScoring::enabled_from_searcher(searcher))
+        .map_err(map_tantivy_err)?;
+    let mut ranked = RankedMatches::default();
+    for (ordinal, reader) in searcher.segment_readers().iter().enumerate() {
+        let mut scorer = weight.scorer(reader, 1.0).map_err(map_tantivy_err)?;
+        let columns = if fast {
+            let ff = reader.fast_fields();
+            Some((
+                ff.i64("utc_seconds").map_err(map_tantivy_err)?,
+                ff.u64("utc_nanos").map_err(map_tantivy_err)?,
+                ff.i64("fact_id").map_err(map_tantivy_err)?,
+            ))
+        } else {
+            None
+        };
+        while scorer.doc() != TERMINATED {
+            let doc = scorer.doc();
+            let address = DocAddress::new(ordinal as u32, doc);
+            let score = scorer.score();
+            scorer.advance();
+            if reader.is_deleted(doc) {
+                continue;
+            }
+            let (time, fact_id) = if let Some((seconds, nanos, ids)) = &columns {
+                let (Some(sec), Some(ns), Some(id)) =
+                    (seconds.first(doc), nanos.first(doc), ids.first(doc))
+                else {
+                    return Err(GaalError::Internal(
+                        "missing search data, run gaal index backfill".to_string(),
+                    ));
+                };
+                ((sec, ns), id)
+            } else {
+                // Pre-upgrade indexes have only stored timestamps. Retain
+                // backwards compatibility without rewriting the index on read.
+                let row: TantivyDocument = searcher.doc(address).map_err(map_tantivy_err)?;
+                (
+                    timestamp_key(&doc_text(&row, ts_field).unwrap_or_default()),
+                    0,
+                )
+            };
+            if time == INVALID_TIME {
+                ranked.skipped_invalid_timestamps += 1;
+                continue;
+            }
+            if since.is_some_and(|lower| time < lower) {
+                continue;
+            }
+            ranked.total += 1;
+            let hit = RankedHit {
+                score,
+                time,
+                fact_id,
+                address,
+            };
+            if ranked.hits.len() < limit {
+                ranked.hits.push(Reverse(hit));
+            } else if let Some(mut worst) = ranked.hits.peek_mut() {
+                if hit > worst.0 {
+                    *worst = Reverse(hit);
+                }
+            }
+        }
+    }
+    Ok(ranked)
 }
 
 fn print_search_human(conn: &Connection, results: &[SearchResult]) {
@@ -425,12 +610,6 @@ fn parse_relative_duration(value: &str) -> Option<DateTime<Utc>> {
     now.checked_sub_signed(delta)
 }
 
-fn fact_is_after(ts: &str, bound: &DateTime<Utc>) -> bool {
-    DateTime::parse_from_rfc3339(ts)
-        .map(|parsed| parsed.with_timezone(&Utc) >= *bound)
-        .unwrap_or(false)
-}
-
 fn session_ids_for_cwd(conn: &Connection, cwd: &str) -> Result<HashSet<String>, GaalError> {
     let pattern = format!("%{cwd}%");
     let mut stmt = conn
@@ -458,29 +637,85 @@ fn tantivy_path() -> PathBuf {
     gaal_home().join("tantivy")
 }
 
-fn open_existing_index() -> Result<Index, GaalError> {
-    let path = tantivy_path();
-    if !path.exists() || !path.join("meta.json").exists() {
-        return Err(GaalError::NoIndex);
+const SEARCH_GENERATION: &str = "gaal-search-v2";
+
+fn upgraded_path() -> PathBuf {
+    gaal_home().join("tantivy-v2")
+}
+
+/// Backfill also repairs a missing, legacy or interrupted search generation
+/// when the SQLite rows themselves have not changed.
+pub fn needs_rebuild() -> bool {
+    !matches!(open_existing_index(), Ok((_, true)))
+}
+
+fn incompatible_index(path: &Path) -> GaalError {
+    GaalError::Internal(format!(
+        "incompatible search data at {}. Index left untouched",
+        path.display()
+    ))
+}
+
+/// A sibling becomes authoritative only once its first commit is visible.
+/// The boolean selects numeric fast fields versus stored legacy timestamps.
+fn open_existing_index() -> Result<(Index, bool), GaalError> {
+    let schema = build_schema();
+    let sibling = upgraded_path();
+    let primary = tantivy_path();
+    for path in [&sibling, &primary] {
+        if !path.join("meta.json").exists() {
+            continue;
+        }
+        let index = Index::open_in_dir(path).map_err(map_tantivy_err)?;
+        let meta = index.load_metas().map_err(map_tantivy_err)?;
+        if meta.schema == schema {
+            if meta.payload.as_deref() == Some(SEARCH_GENERATION) {
+                return Ok((index, true));
+            }
+            // Creating an index also creates an empty, uncommitted meta.json.
+            if meta.segments.is_empty() && meta.opstamp == 0 {
+                continue;
+            }
+        }
+        if path == &sibling {
+            return Err(incompatible_index(path));
+        }
+        return Ok((index, false));
     }
-    Index::open_in_dir(&path).map_err(map_tantivy_err)
+    Err(GaalError::NoIndex)
 }
 
 fn open_or_create_index() -> Result<Index, GaalError> {
-    let path = tantivy_path();
+    let primary = tantivy_path();
+    let sibling = upgraded_path();
+    let schema = build_schema();
+    // New homes can keep the original path. A legacy, damaged or unknown
+    // primary is preserved in place, even if its metadata cannot be read.
+    if !sibling.exists() && primary.join("meta.json").exists() {
+        if let Ok(index) = Index::open_in_dir(&primary) {
+            if index.schema() == schema {
+                return Ok(index);
+            }
+        }
+    }
+    let path = if sibling.exists() || (primary.exists() && fs::read_dir(&primary)?.next().is_some())
+    {
+        sibling
+    } else {
+        primary
+    };
     fs::create_dir_all(&path)?;
-
     if path.join("meta.json").exists() {
         let index = Index::open_in_dir(&path).map_err(map_tantivy_err)?;
-        if resolve_fields(&index.schema()).is_ok() {
-            return Ok(index);
+        if index.schema() != schema {
+            return Err(incompatible_index(&path));
         }
-        drop(index);
-        fs::remove_dir_all(&path)?;
-        fs::create_dir_all(&path)?;
+        return Ok(index);
     }
-
-    Index::create_in_dir(&path, build_schema()).map_err(map_tantivy_err)
+    if fs::read_dir(&path)?.next().is_some() {
+        return Err(incompatible_index(&path));
+    }
+    Index::create_in_dir(&path, schema).map_err(map_tantivy_err)
 }
 
 fn build_schema() -> Schema {
@@ -493,35 +728,31 @@ fn build_schema() -> Schema {
     builder.add_text_field("detail", TEXT | STORED);
     builder.add_text_field("ts", STRING | STORED);
     builder.add_text_field("session_headline", TEXT | STORED);
+    // Keep original text for display and date comparisons at full precision
+    // in UTC. Fast fields avoid loading stored text for every candidate.
+    builder.add_i64_field("utc_seconds", FAST);
+    builder.add_u64_field("utc_nanos", FAST);
+    builder.add_i64_field("fact_id", FAST);
     builder.build()
 }
 
 fn resolve_fields(schema: &Schema) -> Result<SearchIndexFields, GaalError> {
+    let field = |name: &str| {
+        schema.get_field(name).map_err(|_| {
+            GaalError::Internal(format!(
+                "missing search field {name}. Run gaal index backfill to rebuild from SQLite"
+            ))
+        })
+    };
     Ok(SearchIndexFields {
-        session_id: schema
-            .get_field("session_id")
-            .map_err(|_| GaalError::Internal("missing tantivy field: session_id".to_string()))?,
-        engine: schema
-            .get_field("engine")
-            .map_err(|_| GaalError::Internal("missing tantivy field: engine".to_string()))?,
-        turn: schema
-            .get_field("turn")
-            .map_err(|_| GaalError::Internal("missing tantivy field: turn".to_string()))?,
-        fact_type: schema
-            .get_field("fact_type")
-            .map_err(|_| GaalError::Internal("missing tantivy field: fact_type".to_string()))?,
-        subject: schema
-            .get_field("subject")
-            .map_err(|_| GaalError::Internal("missing tantivy field: subject".to_string()))?,
-        detail: schema
-            .get_field("detail")
-            .map_err(|_| GaalError::Internal("missing tantivy field: detail".to_string()))?,
-        ts: schema
-            .get_field("ts")
-            .map_err(|_| GaalError::Internal("missing tantivy field: ts".to_string()))?,
-        session_headline: schema.get_field("session_headline").map_err(|_| {
-            GaalError::Internal("missing tantivy field: session_headline".to_string())
-        })?,
+        session_id: field("session_id")?,
+        engine: field("engine")?,
+        turn: field("turn")?,
+        fact_type: field("fact_type")?,
+        subject: field("subject")?,
+        detail: field("detail")?,
+        ts: field("ts")?,
+        session_headline: field("session_headline")?,
     })
 }
 
@@ -544,7 +775,7 @@ fn turn_to_u64(value: Option<i64>) -> u64 {
 }
 
 fn snippet_chars(context: usize) -> usize {
-    120 + context.saturating_mul(80)
+    120usize.saturating_add(context.saturating_mul(80))
 }
 
 fn truncate_chars(input: &str, limit: usize) -> String {

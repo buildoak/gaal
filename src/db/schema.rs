@@ -619,6 +619,33 @@ pub fn open_db() -> Result<Connection, GaalError> {
     Ok(conn)
 }
 
+/// Unlike the general read-mostly connection, previews and recall must not
+/// initialize an index or perform an opportunistic migration.
+pub(crate) fn open_existing_db_strict() -> Result<Connection, GaalError> {
+    let path = db_path();
+    if !path.try_exists()? {
+        return Err(GaalError::NoIndex);
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    Ok(conn)
+}
+
+/// Like an ordinary empty index for planning and lookup, without creating it on disk.
+pub fn open_preview_db() -> Result<Connection, GaalError> {
+    match open_existing_db_strict() {
+        Err(GaalError::NoIndex) => {
+            let conn = Connection::open_in_memory()?;
+            init_db(&conn)?;
+            Ok(conn)
+        }
+        result => result,
+    }
+}
+
 /// Open the default SQLite database in **read-mostly** mode.
 ///
 /// No DDL is executed on the fast path. If the existing database predates a

@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
@@ -23,15 +23,23 @@ pub use types::{Engine, ParsedSession, SessionMeta};
 
 /// Detects which engine produced the JSONL stream at `path`.
 pub fn detect_engine(path: &Path) -> Result<Engine> {
-    let file = File::open(path)
+    let reader = crate::source::open_jsonl(path)
         .with_context(|| format!("failed to open session file: {}", path.display()))?;
-    let reader = BufReader::new(file);
     let mut seen = 0usize;
 
-    for line_result in reader.lines() {
+    // A first record can include megabytes of inline data. Bound probes for
+    // rollout sources. A byte cutoff may land inside a UTF-8 character, so
+    // decode only after splitting the stream, with a filename fallback below.
+    let limit = if crate::source::is_compressed(path)
+        || crate::discovery::codex::rollout_uuid(path).is_some()
+    {
+        crate::discovery::codex::HEAD_BYTES
+    } else {
+        u64::MAX
+    };
+    for line_result in reader.take(limit).split(b'\n') {
         let line = line_result.context("failed to read JSONL line")?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
 
@@ -40,7 +48,7 @@ pub fn detect_engine(path: &Path) -> Result<Engine> {
             break;
         }
 
-        let record: Value = match serde_json::from_str(trimmed) {
+        let record: Value = match serde_json::from_slice(&line) {
             Ok(value) => value,
             Err(_) => continue,
         };
@@ -127,14 +135,66 @@ pub fn parse_discovered_session(discovered: &DiscoveredSession) -> Result<Parsed
     }
 }
 
+/// Physical high-water mark for one Codex read. An active writer can leave an
+/// unfinished line at EOF. Never advance the index past that prefix. Rollouts
+/// copied without a trailing newline are valid if their final record is whole.
+pub(crate) fn codex_snapshot_len(path: &Path) -> Result<u64> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if crate::source::is_compressed(path) || len == 0 {
+        return Ok(len);
+    }
+    let mut buf = [0u8; 8192];
+    let mut end = len;
+    let line_start = loop {
+        let start = end.saturating_sub(buf.len() as u64);
+        let chunk = &mut buf[..(end - start) as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(chunk)?;
+        if let Some(i) = chunk.iter().rposition(|&b| b == b'\n') {
+            break start + i as u64 + 1;
+        }
+        if start == 0 {
+            break 0;
+        }
+        end = start;
+    };
+    if line_start == len {
+        return Ok(len);
+    }
+    file.seek(SeekFrom::Start(line_start))?;
+    // Validate only the last record and discard its values as they stream in.
+    let tail = BufReader::new(file.take(len - line_start));
+    match serde_json::from_reader::<_, serde::de::IgnoredAny>(tail) {
+        Ok(_) => Ok(len),
+        Err(error) if error.is_io() => Err(error.into()),
+        Err(_) => Ok(line_start),
+    }
+}
+
 /// Parses only newly appended JSONL content starting at byte `offset`.
 ///
 /// Uses the unified pipeline: JSONL → parse_events_from_offset() → extract_parsed_session().
 pub fn parse_session_incremental(path: &Path, offset: u64) -> Result<(ParsedSession, u64)> {
+    if offset != 0 && crate::source::is_compressed(path) {
+        bail!("compressed Codex traces require a full parse");
+    }
     let engine = detect_engine(path)?;
     let events = match engine {
         Engine::Claude => claude::parse_events_from_offset(path, offset)?,
-        Engine::Codex => codex::parse_events_from_offset(path, offset)?,
+        Engine::Codex => {
+            let len = codex_snapshot_len(path)?;
+            if offset > len {
+                bail!("Codex trace shrank below its cursor; use a full parse");
+            }
+            let reader = crate::source::open_jsonl(path)?;
+            let events = if crate::source::is_compressed(path) {
+                codex::parse_events_from_reader(reader, path, 0)?
+            } else {
+                codex::parse_events_from_reader(reader.take(len), path, offset)?
+            };
+            return Ok((facts::extract_parsed_session(&events, engine, path), len));
+        }
         Engine::Gemini => gemini::parse_events_from_offset(path, offset)?,
         Engine::Agy => agy::parse_events_from_offset(path, offset)?,
         Engine::Hermes => {
@@ -253,14 +313,17 @@ fn extract_agy_session_id_from_content(path: &Path) -> Option<String> {
 /// Infer engine from the JSONL file's path when content-based detection fails.
 ///
 /// Files under `~/.claude/projects/` are Claude sessions; files under
-/// `~/.codex/sessions/` are Codex sessions.  This handles empty / abandoned
+/// a Codex session tree are Codex sessions. This handles empty / abandoned
 /// session files that contain no parseable records.
 fn detect_engine_from_path(path: &Path) -> Option<Engine> {
     let path_str = path.to_str()?;
     if path_str.contains("/.claude/projects/") {
         return Some(Engine::Claude);
     }
-    if path_str.contains("/.codex/sessions/") {
+    if path_str.contains("/.codex/sessions/")
+        || path_str.contains("/.codex/archived_sessions/")
+        || crate::discovery::codex::rollout_uuid(path).is_some()
+    {
         return Some(Engine::Codex);
     }
     if path_str.contains("/.gemini/antigravity-cli/") {

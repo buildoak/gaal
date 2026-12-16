@@ -1,12 +1,14 @@
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::BufRead;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use super::common::as_i64;
+use super::types::CodexTurn;
+use crate::model::fact::ExecutionMeta;
+
+use super::common::{as_i64, mask_command};
 use super::event::{ContentBlock, EventKind, SessionEvent, ToolUseEvent};
 
 /// Parses a full Codex JSONL session file into canonical events.
@@ -16,23 +18,51 @@ pub fn parse_events(path: &Path) -> Result<Vec<SessionEvent>> {
 
 /// Parses Codex JSONL events starting from a byte offset.
 pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionEvent>> {
-    let file = File::open(path)
+    if offset != 0 && crate::source::is_compressed(path) {
+        anyhow::bail!("compressed Codex traces require a full parse");
+    }
+    let reader = crate::source::open_jsonl(path)
         .with_context(|| format!("failed to open Codex session file: {}", path.display()))?;
-    let mut reader = BufReader::new(file);
+    parse_events_from_reader(reader, path, offset)
+}
 
+/// Parse a bounded source snapshot, retaining prefix state across the offset.
+pub(crate) fn parse_events_from_reader(
+    reader: impl BufRead,
+    path: &Path,
+    offset: u64,
+) -> Result<Vec<SessionEvent>> {
+    parse_checked_snapshot(reader, path, offset, &mut SnapshotHints::default())
+}
+
+/// Snapshot evidence needed for safe checkpoint replay. A replay can seed
+/// the inherited token baseline even when its reader starts after the fork.
+#[derive(Default)]
+pub(crate) struct SnapshotHints {
+    pub starts: Vec<(u64, String)>,
+    pub malformed: usize,
+    pub skipped_fork_baseline_total: Option<i64>,
+}
+
+/// Count malformed nonempty rows separately from valid but unknown records.
+pub(crate) fn parse_checked_snapshot(
+    mut reader: impl BufRead,
+    path: &Path,
+    offset: u64,
+    hints: &mut SnapshotHints,
+) -> Result<Vec<SessionEvent>> {
     let mut events: Vec<SessionEvent> = Vec::new();
     let mut tool_meta_by_call_id: HashMap<String, (String, Value)> = HashMap::new();
     let mut line_offset = 0_u64;
-    let mut forked_child_session = false;
-    let mut child_stream_started = true;
-    let mut skipped_fork_baseline_total: Option<i64> = None;
+    let mut scope = CodexScope::for_path(path);
+    let mut native = NativeState::default();
     let mut conversation = ConversationState::default();
 
     loop {
         let mut line = String::new();
         let bytes_read = reader
             .read_line(&mut line)
-            .context("failed to read Codex JSONL line")?;
+            .with_context(|| format!("failed to read Codex JSONL line: {}", path.display()))?;
         if bytes_read == 0 {
             break;
         }
@@ -46,8 +76,23 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
 
         let record: Value = match serde_json::from_str(trimmed) {
             Ok(value) => value,
-            Err(_) => continue,
+            Err(_) => {
+                hints.malformed += 1;
+                continue;
+            }
         };
+        let payload = &record["payload"];
+        if !scope.accepts(&record) {
+            if payload["type"] == "token_count" {
+                if let Some(total) = payload
+                    .pointer("/info/total_token_usage/total_tokens")
+                    .and_then(Value::as_i64)
+                {
+                    hints.skipped_fork_baseline_total = Some(total);
+                }
+            }
+            continue;
+        }
 
         let ts = codex_event_timestamp(&record);
         let record_type = record
@@ -58,39 +103,10 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
 
         match record_type {
             "session_meta" => {
-                let session_id = record
-                    .pointer("/payload/id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let cwd = record
-                    .pointer("/payload/cwd")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let version = record
-                    .pointer("/payload/cli_version")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let parent_thread_id = record
-                    .pointer("/payload/source/subagent/thread_spawn/parent_thread_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let forked_from_id = record
-                    .pointer("/payload/forked_from_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or(parent_thread_id);
-                let is_forked_child_meta = forked_from_id.is_some();
-                if is_forked_child_meta {
-                    // Codex forked subagent logs may preserve the parent's
-                    // context by copying parent records before the child's own
-                    // turn_context. Those inherited records contain valid
-                    // parent usage counters, but they are not child-local work.
-                    forked_child_session = true;
-                    child_stream_started = false;
-                } else if forked_child_session && !child_stream_started {
-                    // Parent session_meta copied into a forked child log.
-                    continue;
-                }
+                let session_id = scope.thread_id.clone();
+                let cwd = field(payload, "cwd");
+                let version = field(payload, "cli_version");
+                let forked_from_id = parent_id(payload);
                 conversation = ConversationState::default();
                 if !should_emit {
                     continue;
@@ -121,26 +137,22 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
                 });
             }
             "turn_context" => {
-                if forked_child_session {
-                    child_stream_started = true;
+                conversation.observe_turn(payload["turn_id"].as_str());
+                if let Some(id) = conversation.turn_id.as_deref() {
+                    let turn = native.observe_turn(id, payload, ts.as_deref());
+                    if should_emit {
+                        events.push(SessionEvent {
+                            timestamp: ts.clone(),
+                            kind: EventKind::CodexTurn(turn.clone()),
+                        });
+                    }
                 }
-                conversation
-                    .observe_turn(record.pointer("/payload/turn_id").and_then(Value::as_str));
                 if !should_emit {
                     continue;
                 }
-                let session_id = record
-                    .pointer("/payload/id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let cwd = record
-                    .pointer("/payload/cwd")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let model = record
-                    .pointer("/payload/model")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                let session_id = scope.thread_id.clone().or_else(|| field(payload, "id"));
+                let cwd = field(payload, "cwd");
+                let model = field(payload, "model");
                 events.push(SessionEvent {
                     timestamp: ts.clone(),
                     kind: EventKind::Meta {
@@ -155,16 +167,6 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
                 });
             }
             "event_msg" => {
-                if forked_child_session && !child_stream_started {
-                    if record.pointer("/payload/type").and_then(Value::as_str)
-                        == Some("token_count")
-                    {
-                        skipped_fork_baseline_total = record
-                            .pointer("/payload/info/total_token_usage/total_tokens")
-                            .and_then(|v| v.as_i64().or_else(|| v.as_u64().map(|u| u as i64)));
-                    }
-                    continue;
-                }
                 let event_type = record
                     .pointer("/payload/type")
                     .and_then(Value::as_str)
@@ -174,9 +176,32 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
                         if let Some(id) = record.pointer("/payload/turn_id").and_then(Value::as_str)
                         {
                             conversation.observe_turn(Some(id));
+                            let turn = native.observe_turn(id, payload, ts.as_deref());
+                            if should_emit {
+                                hints.starts.push((line_start, id.to_owned()));
+                                events.push(SessionEvent {
+                                    timestamp: ts.clone(),
+                                    kind: EventKind::CodexTurn(turn.clone()),
+                                });
+                            }
                         } else {
                             conversation = ConversationState::default();
                         }
+                    }
+                    "item_completed" => {
+                        native.observe_item(
+                            payload,
+                            scope.thread_id.as_deref(),
+                            conversation.turn_id.as_deref(),
+                            |kind| {
+                                if should_emit {
+                                    events.push(SessionEvent {
+                                        timestamp: ts.clone(),
+                                        kind,
+                                    });
+                                }
+                            },
+                        );
                     }
                     "user_message" => {
                         if let Some(text) = legacy_user_text(&record) {
@@ -264,9 +289,8 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
                         let total_tokens = record
                             .pointer("/payload/info/total_token_usage/total_tokens")
                             .and_then(|v| v.as_i64().or_else(|| v.as_u64().map(|u| u as i64)));
-                        if forked_child_session
-                            && skipped_fork_baseline_total.is_some()
-                            && total_tokens == skipped_fork_baseline_total
+                        if hints.skipped_fork_baseline_total.is_some()
+                            && total_tokens == hints.skipped_fork_baseline_total
                         {
                             continue;
                         }
@@ -310,9 +334,6 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
                 }
             }
             "response_item" => {
-                if forked_child_session && !child_stream_started {
-                    continue;
-                }
                 let payload_type = record
                     .pointer("/payload/type")
                     .and_then(Value::as_str)
@@ -368,7 +389,21 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
                         .unwrap_or("")
                         .to_string();
                     let name = extract_tool_name(&record, payload_type);
-                    let input = extract_tool_input_event(&record, payload_type);
+                    // Code-mode "exec" is a JavaScript wrapper, not a command.
+                    // Neither wrapper code nor its combined output is shell evidence.
+                    let input = match name.as_str() {
+                        "exec" | "wait" => Value::Null,
+                        "exec_command" | "Bash" => {
+                            let mut input = extract_tool_input_event(&record, payload_type);
+                            for key in ["cmd", "command"] {
+                                if let Some(cmd) = input.get(key).and_then(Value::as_str) {
+                                    input[key] = Value::String(mask_command(cmd));
+                                }
+                            }
+                            input
+                        }
+                        _ => extract_tool_input_event(&record, payload_type),
+                    };
                     if !id.is_empty() {
                         tool_meta_by_call_id.insert(id.clone(), (name.clone(), input.clone()));
                     }
@@ -398,7 +433,11 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
                         .cloned()
                         .map(|(name, input)| (Some(name), Some(input)))
                         .unwrap_or((None, None));
-                    let content = codex_tool_result_content(record.pointer("/payload/output"));
+                    let content = match tool_name.as_deref() {
+                        Some("exec" | "wait") => None,
+                        None if payload_type == "custom_tool_call_output" => None,
+                        _ => codex_tool_result_content(record.pointer("/payload/output")),
+                    };
                     let is_error = record
                         .pointer("/payload/is_error")
                         .and_then(Value::as_bool)
@@ -425,17 +464,404 @@ pub fn parse_events_from_offset(path: &Path, offset: u64) -> Result<Vec<SessionE
                 }
             }
             "inter_agent_communication_metadata" => {
-                if !forked_child_session || child_stream_started {
-                    conversation.pending_trigger = record
-                        .pointer("/payload/trigger_turn")
-                        .and_then(Value::as_bool);
-                }
+                conversation.pending_trigger = payload["trigger_turn"].as_bool();
             }
             _ => {}
         }
     }
 
+    native.remove_mirrors(&mut events);
     Ok(events)
+}
+
+/// UUIDv7 carries its creation time in the high 48 bits. Ignore other UUID
+/// versions and unfamiliar identifiers rather than comparing arbitrary IDs.
+fn uuid_v7_millis(id: &str) -> Option<u64> {
+    let bytes = id.as_bytes();
+    if !crate::util::is_uuid(id)
+        || bytes[14] != b'7'
+        || !matches!(bytes[19], b'8' | b'9' | b'a' | b'b' | b'A' | b'B')
+    {
+        return None;
+    }
+    let high = u64::from_str_radix(&id[..8], 16).ok()?;
+    let low = u64::from_str_radix(&id[9..13], 16).ok()?;
+    Some((high << 16) | low)
+}
+
+pub(crate) fn turn_belongs_to_child(thread_id: &str, turn_id: &str) -> Option<bool> {
+    Some(uuid_v7_millis(turn_id)? >= uuid_v7_millis(thread_id)?)
+}
+
+pub(crate) fn parent_id(payload: &Value) -> Option<String> {
+    field(payload, "forked_from_id")
+        .or_else(|| field(payload, "parent_thread_id"))
+        .or_else(|| {
+            payload
+                .pointer("/source/subagent/thread_spawn/parent_thread_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+}
+
+/// Shared by the event and subagent parsers. A newer copied history can
+/// contain several complete parent turns and even another session header.
+/// In older paginated files the marker may instead be the *end* of the file.
+/// Across ~4,400 marked children, shared parent turns (including older turns
+/// copied into two siblings) predated the child's native creation time.
+#[derive(Default)]
+pub(crate) struct CodexScope {
+    next_ordinal: u64,
+    header_seen: bool,
+    has_parent: bool,
+    thread_id: Option<String>,
+    marker: Option<u64>,
+    nested_header: bool,
+    wait_for_context: bool,
+}
+
+impl CodexScope {
+    /// A standard filename is an ownership hint even when the header is
+    /// absent or incomplete. Preserve explicit metadata for conflict checks.
+    pub(crate) fn for_path(path: &Path) -> Self {
+        Self {
+            thread_id: crate::discovery::codex::rollout_uuid(path).map(str::to_owned),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn accepts(&mut self, record: &Value) -> bool {
+        let ordinal = record["ordinal"].as_u64().unwrap_or(self.next_ordinal);
+        self.next_ordinal = ordinal.saturating_add(1);
+        let payload = &record["payload"];
+        let kind = record["type"].as_str().unwrap_or_default();
+        if kind == "session_meta" {
+            let id = field(payload, "id")
+                .or_else(|| field(payload, "session_id"))
+                .or_else(|| field(record, "session_id"));
+            if self.header_seen {
+                // Even unmarked thread_spawn children can copy a parent
+                // preamble. A repeated header for our own ID is harmless.
+                if id.is_none() || id != self.thread_id {
+                    self.nested_header = true;
+                    self.wait_for_context |= self.has_parent && self.marker.is_none();
+                }
+                return false;
+            }
+            self.header_seen = true;
+            if id.is_some() {
+                self.thread_id = id;
+            }
+            self.has_parent = parent_id(payload).is_some();
+            if self.has_parent {
+                self.marker = payload["subagent_history_start_ordinal"].as_u64();
+                self.wait_for_context =
+                    self.marker.is_none() && payload["forked_from_id"].is_string();
+            }
+            return true;
+        }
+        if kind == "event_msg"
+            && self
+                .thread_id
+                .as_deref()
+                .zip(payload["thread_id"].as_str())
+                .is_some_and(|(own, source)| own != source)
+        {
+            return false;
+        }
+        let context = kind == "turn_context";
+        let task = kind == "event_msg" && payload["type"] == "task_started";
+        if let Some(marker) = self.marker {
+            // A nested header positively identifies a copied prefix. Otherwise
+            // unlock early only on a child-local task, never on command text,
+            // a copied message or a wall timestamp rewritten during a fork.
+            // Synthetic "rollout-N" tasks can even have a rewritten started_at.
+            if ordinal < marker
+                && (self.nested_header
+                    || !(task || context)
+                    || self.own_turn(payload) != Some(true))
+            {
+                return false;
+            }
+            self.marker = None;
+        }
+        if self.wait_for_context {
+            // Legacy forks with no ordinal can start directly at turn_context.
+            let own = self.own_turn(payload);
+            // Some command-only children omit both task_started and context.
+            // A matching native completion can establish ownership only when
+            // there is no nested header indicating an inherited preamble.
+            let local_item = !self.nested_header
+                && kind == "event_msg"
+                && payload["type"] == "item_completed"
+                && self.thread_id.is_some()
+                && payload["thread_id"].as_str() == self.thread_id.as_deref();
+            if !((context || local_item) && own != Some(false) || task && own == Some(true)) {
+                return false;
+            }
+            self.wait_for_context = false;
+        }
+        true
+    }
+
+    fn own_turn(&self, payload: &Value) -> Option<bool> {
+        self.thread_id
+            .as_deref()
+            .zip(payload["turn_id"].as_str())
+            .and_then(|(thread, turn)| turn_belongs_to_child(thread, turn))
+    }
+}
+
+fn field(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Observation {
+    Command,
+    Patch,
+    Image,
+    Spawn,
+}
+
+impl Observation {
+    fn matches(self, name: &str) -> bool {
+        matches!(
+            (self, name),
+            (Self::Command, "Bash" | "exec_command")
+                | (Self::Patch, "apply_patch")
+                | (Self::Image, "view_image")
+                | (Self::Spawn, "spawn_agent")
+        )
+    }
+}
+
+#[derive(Default)]
+struct NativeState {
+    turns: HashMap<String, CodexTurn>,
+    observed: HashMap<String, Observation>,
+}
+
+impl NativeState {
+    fn observe_turn(&mut self, id: &str, payload: &Value, ts: Option<&str>) -> &CodexTurn {
+        let turn = self
+            .turns
+            .entry(id.to_owned())
+            .or_insert_with(|| CodexTurn {
+                turn_id: id.to_owned(),
+                ts: ts.map(str::to_owned),
+                model: None,
+                effort: None,
+            });
+        if let Some(model) = field(payload, "model") {
+            turn.model = Some(model);
+        }
+        if let Some(effort) =
+            field(payload, "effort").or_else(|| field(payload, "reasoning_effort"))
+        {
+            turn.effort = Some(effort);
+        }
+        if turn.ts.is_none() {
+            turn.ts = ts.map(str::to_owned);
+        }
+        turn
+    }
+
+    fn observe_item(
+        &mut self,
+        payload: &Value,
+        owner: Option<&str>,
+        current_turn: Option<&str>,
+        mut emit: impl FnMut(EventKind),
+    ) {
+        let item = &payload["item"];
+        let kind = match item["type"].as_str() {
+            Some("CommandExecution") => Observation::Command,
+            Some("FileChange") if item["status"] == "completed" => Observation::Patch,
+            Some("ImageView") => Observation::Image,
+            Some("SubAgentActivity") if item["kind"] == "started" => Observation::Spawn,
+            // User and agent messages already have canonical response_item
+            // records. Never stringify reasoning, extension or result bodies.
+            _ => return,
+        };
+        let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        if self.observed.contains_key(id) {
+            return;
+        }
+        let turn_id = || field(payload, "turn_id").or_else(|| current_turn.map(str::to_owned));
+        let observed_tool = |name: &str, input: Value| {
+            EventKind::ObservedTool(
+                ToolUseEvent {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                    input,
+                },
+                turn_id(),
+            )
+        };
+        match kind {
+            Observation::Command => {
+                let Some(command) = normalize_command(&item["command"]) else {
+                    return;
+                };
+                let Some(thread_id) =
+                    field(payload, "thread_id").or_else(|| owner.map(str::to_owned))
+                else {
+                    return;
+                };
+                let turn_id = turn_id();
+                let turn = turn_id.as_ref().and_then(|id| self.turns.get(id));
+                let execution = ExecutionMeta {
+                    id: id.to_owned(),
+                    thread_id,
+                    turn_id,
+                    model: turn.and_then(|t| t.model.clone()),
+                    effort: turn.and_then(|t| t.effort.clone()),
+                    cwd: field(item, "cwd"),
+                    status: field(item, "status").unwrap_or_else(|| "unknown".to_owned()),
+                    duration_ms: duration_ms(item, payload),
+                };
+                let exit_code = item["exit_code"]
+                    .as_i64()
+                    .and_then(|n| i32::try_from(n).ok());
+                emit(EventKind::CommandExecution {
+                    command,
+                    exit_code,
+                    execution,
+                });
+            }
+            Observation::Patch => {
+                let Some(changes) = item["changes"].as_object() else {
+                    return;
+                };
+                let mut emitted = false;
+                for (path, change) in changes {
+                    let action = change["type"].as_str();
+                    let name = match action {
+                        Some("add") => "Write",
+                        Some("update" | "delete") => "Edit",
+                        _ => continue,
+                    };
+                    let mut input = json!({"file_path": path, "change_type": action});
+                    if let Some(dest) = change["move_path"].as_str() {
+                        input["move_path"] = json!(dest);
+                    }
+                    emit(observed_tool(name, input));
+                    emitted = true;
+                }
+                if !emitted {
+                    return;
+                }
+            }
+            Observation::Image => {
+                let Some(path) = item["path"].as_str() else {
+                    return;
+                };
+                emit(observed_tool("Read", json!({"file_path": path})));
+            }
+            Observation::Spawn => {
+                let Some(child) = item["agent_thread_id"].as_str() else {
+                    return;
+                };
+                emit(observed_tool(
+                    "Task",
+                    json!({
+                        "description": item["agent_path"].as_str().unwrap_or(child),
+                        "agent_thread_id": child,
+                        "model": item["model"].as_str().unwrap_or("unknown"),
+                        "reasoning_effort": item["reasoning_effort"].as_str(),
+                    }),
+                ));
+            }
+        }
+        self.observed.insert(id.to_owned(), kind);
+    }
+
+    /// A terminal item supersedes an intent only on an exact ID and tool
+    /// match. Several executions can share one JS wrapper and command text.
+    fn remove_mirrors(&self, events: &mut Vec<SessionEvent>) {
+        if self.observed.is_empty() {
+            return;
+        }
+        let matches =
+            |id: &str, name: &str| self.observed.get(id).is_some_and(|kind| kind.matches(name));
+        events.retain_mut(|event| {
+            match &event.kind {
+                EventKind::ToolUse(tool) if matches(&tool.id, &tool.name) => {
+                    event.kind = EventKind::ToolCallMirror;
+                }
+                EventKind::ToolResult {
+                    tool_use_id,
+                    tool_name: Some(name),
+                    ..
+                } if matches(tool_use_id, name) => return false,
+                _ => {}
+            }
+            true
+        });
+    }
+}
+
+fn duration_ms(item: &Value, payload: &Value) -> Option<u64> {
+    if let Some(ms) = item["duration_ms"].as_u64() {
+        return Some(ms);
+    }
+    let duration = &item["duration"];
+    if let Some(secs) = duration["secs"].as_u64() {
+        let nanos = duration["nanos"].as_u64().unwrap_or(0);
+        return secs.checked_mul(1000)?.checked_add(nanos / 1_000_000);
+    }
+    payload["completed_at_ms"]
+        .as_u64()?
+        .checked_sub(payload["started_at_ms"].as_u64()?)
+}
+
+/// Recognize a shell's script argument only for an unambiguous shell
+/// invocation. Preserve all other argv boundaries using inert display quotes.
+fn normalize_command(command: &Value) -> Option<String> {
+    if let Some(text) = command.as_str().filter(|s| !s.trim().is_empty()) {
+        return Some(mask_command(text));
+    }
+    let argv = command
+        .as_array()?
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<Vec<_>>>()?;
+    if argv.first()?.is_empty() {
+        return None;
+    }
+    if let [shell, flags, script] = argv.as_slice() {
+        let name = shell.rsplit('/').next()?;
+        if matches!(name, "sh" | "bash" | "dash" | "ksh" | "zsh" | "fish")
+            && matches!(*flags, "-c" | "-lc" | "-cl")
+            && !script.trim().is_empty()
+        {
+            return Some(mask_command(script));
+        }
+    }
+    let display = argv
+        .iter()
+        .map(|arg| {
+            if !arg.is_empty()
+                && arg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b))
+            {
+                (*arg).to_owned()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(mask_command(&display))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -726,6 +1152,26 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         std::env::temp_dir().join(format!("gaal-codex-{unique}-{name}.jsonl"))
+    }
+
+    #[test]
+    fn snapshot_hints_track_only_local_starts_and_nonempty_malformed_rows() {
+        let prefix = concat!(
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"child\",\"parent_thread_id\":\"parent\",\"subagent_history_start_ordinal\":3}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"parent-turn\"}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"total_tokens\":17}}}}\n",
+            "\nnot-json\n"
+        );
+        let start = json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"local"}});
+        let source = format!("{prefix}{start}\n");
+        let mut hints = SnapshotHints::default();
+        parse_checked_snapshot(source.as_bytes(), Path::new("synthetic"), 0, &mut hints).unwrap();
+        assert_eq!(hints.malformed, 1);
+        assert_eq!(hints.skipped_fork_baseline_total, Some(17));
+        assert_eq!(
+            hints.starts,
+            vec![(prefix.len() as u64, "local".to_string())]
+        );
     }
 
     #[test]

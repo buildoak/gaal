@@ -20,7 +20,9 @@ pub fn get_subagent_summaries(
     session_dir: &Path,
 ) -> Result<Vec<SubagentSummary>> {
     let parent_path = parent_jsonl.to_string_lossy();
-    let is_codex_parent = parent_path.contains("/.codex/");
+    let is_codex_parent = parent_path.contains("/.codex/")
+        || crate::discovery::codex::rollout_uuid(parent_jsonl).is_some()
+        || crate::discovery::codex::codex_home().is_some_and(|root| parent_jsonl.starts_with(root));
     let metas = if is_codex_parent {
         extract_codex_spawn_summaries(parent_jsonl)?
     } else {

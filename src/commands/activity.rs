@@ -11,7 +11,7 @@ use serde_json::Value;
 use crate::commands::inspect::resolve_one;
 use crate::config::gaal_home;
 use crate::db::open_db_readonly;
-use crate::db::queries::{list_sessions_overlapping_window, ActivityFilter};
+use crate::db::queries::{codex_thread_id, list_sessions_overlapping_window, ActivityFilter};
 use crate::error::GaalError;
 use crate::output::json::print_json;
 use crate::render::session_md::{render_session_activity_markdown_with_db, TimeWindow};
@@ -112,7 +112,8 @@ pub fn run(args: ActivityArgs) -> Result<(), GaalError> {
     let agent_mux_links = load_agent_mux_links();
 
     for session in candidates {
-        let source = Path::new(&session.jsonl_path);
+        let actual_path = crate::source::current_path(&session.engine, &session.jsonl_path);
+        let source = actual_path.as_path();
         if !source.exists() {
             skipped.push(ActivitySkipped {
                 id: session.id,
@@ -123,6 +124,19 @@ pub fn run(args: ActivityArgs) -> Result<(), GaalError> {
         }
 
         let before_stat = source_render_state(&session.engine, source);
+        if session.engine == "codex" {
+            if let Err(err) = crate::source::validate_codex_source(&conn, &session.id, source) {
+                if args.session.is_some() {
+                    return Err(err);
+                }
+                skipped.push(ActivitySkipped {
+                    id: session.id,
+                    engine: session.engine,
+                    reason: err.to_string(),
+                });
+                continue;
+            }
+        }
         let mut activity = match if session.engine == "hermes" {
             crate::render::session_md::render_hermes_session_activity_markdown(
                 source,
@@ -172,18 +186,28 @@ pub fn run(args: ActivityArgs) -> Result<(), GaalError> {
         }
 
         rendered.push(activity.markdown);
+        let thread = if session.engine == "codex" {
+            codex_thread_id(&conn, &session.id, source)?
+        } else {
+            None
+        };
         let dispatch_ids = agent_mux_links
             .iter()
             .filter(|link| {
                 link.engine == session.engine
-                    && normalize_session_id(&session.engine, &link.session_id) == session.id
+                    && dispatch_matches(
+                        &session.engine,
+                        &link.session_id,
+                        &session.id,
+                        thread.as_deref(),
+                    )
             })
             .map(|link| link.dispatch_id.clone())
             .collect();
         rendered_sessions.push(ActivitySessionResult {
             id: session.id,
             engine: session.engine,
-            source_path: session.jsonl_path,
+            source_path: actual_path.to_string_lossy().into_owned(),
             carried_in: activity.carried_in,
             continues_after: activity.continues_after,
             session_latest_event_at: activity.session_latest_event_at,
@@ -485,17 +509,18 @@ fn load_agent_mux_links() -> Vec<AgentMuxLink> {
     out
 }
 
-fn normalize_session_id(engine: &str, raw: &str) -> String {
+fn dispatch_matches(engine: &str, raw: &str, id: &str, thread: Option<&str>) -> bool {
     match engine {
         "codex" => {
-            let hex: String = raw.chars().filter(|c| *c != '-').collect();
-            if hex.len() > 8 {
-                hex[hex.len() - 8..].to_string()
-            } else {
-                hex
-            }
+            // Older dispatches can already contain the Gaal short ID. If
+            // Agent-Mux supplied the whole UUID, compare the whole UUID.
+            raw.eq_ignore_ascii_case(id)
+                || thread.is_some_and(|native| {
+                    raw.eq_ignore_ascii_case(native)
+                        || (raw.len() == 32 && raw.eq_ignore_ascii_case(&native.replace('-', "")))
+                })
         }
-        "claude" => raw.chars().take(8).collect(),
-        _ => raw.to_string(),
+        "claude" => raw.chars().take(8).eq(id.chars()),
+        _ => raw == id,
     }
 }

@@ -34,6 +34,13 @@ enum Commands {
         /// Filter by engine.
         #[arg(long)]
         engine: Option<Engine>,
+        /// Match an indexed Codex turn with this exact model ID.
+        #[arg(long)]
+        turn_model: Option<String>,
+        /// Match a Codex turn's effort, including ultra or persistent.
+        /// With --turn-model both must match the same turn.
+        #[arg(long)]
+        effort: Option<String>,
         /// Filter by session type.
         #[arg(long, value_enum)]
         session_type: Option<SessionTypeFilter>,
@@ -61,7 +68,7 @@ enum Commands {
         /// Return aggregate totals instead of individual sessions.
         #[arg(long)]
         aggregate: bool,
-        /// Show all sessions including noise (0 tool calls and <30s duration).
+        /// Show all sessions including noise (under 30s, no tool calls or Codex commands).
         #[arg(long)]
         all: bool,
         /// Include subagent sessions. Deprecated; sessions are included by default.
@@ -94,6 +101,9 @@ enum Commands {
         /// Token usage breakdown.
         #[arg(long)]
         tokens: bool,
+        /// Indexed Codex turns, models and efforts. Add --commands for execution details.
+        #[arg(long, conflicts_with_all=["files","errors","git","full","tokens","trace","source","include_empty"])]
+        turns: bool,
         /// Full event timeline.
         #[arg(long)]
         trace: bool,
@@ -162,12 +172,12 @@ enum Commands {
 
     /// Inverted query: which session did X to Y.
     #[command(
-        after_long_help = "Available verbs:\n  read       Files opened with the Read tool\n  wrote      Files created/modified with Write or Edit tool\n  ran        Commands executed via Bash tool (matches program names)\n  touched    Any file interaction (read + wrote combined)\n  changed    Files modified (wrote + edited, excludes read-only)\n  deleted    File deletions (rm commands and file removals)"
+        after_long_help = "Available verbs:\n  read       Files opened with the Read tool\n  wrote      Files created/modified with Write or Edit tool\n  ran        Shell executions by program, e.g. gaal who ran cargo\n  installed  Package installation commands\n  touched    File activity or matching command text\n  changed    Writes and Git operations\n  deleted    Deletion-like commands and matching file writes"
     )]
     Who {
-        /// Action verb (read|wrote|ran|touched|changed|deleted).
+        /// Action verb (read|wrote|ran|touched|changed|installed|deleted).
         verb: Option<String>,
-        /// Target file/path/command pattern.
+        /// Target path or program. For command arguments use gaal search --field commands.
         target: Option<String>,
         /// Time window lower bound.
         #[arg(long, default_value = "7d")]
@@ -181,13 +191,13 @@ enum Commands {
         /// Restrict by engine.
         #[arg(long)]
         engine: Option<Engine>,
-        /// Restrict by tag (repeatable).
+        /// Restrict by one tag.
         #[arg(long)]
         tag: Vec<String>,
-        /// For `ran`, only non-zero command exits.
+        /// For `ran`, include only failures (status or non-zero exit).
         #[arg(long)]
         failed: bool,
-        /// Max number of results.
+        /// Maximum matching facts before grouping (at least 1).
         #[arg(long, default_value_t = 10)]
         limit: usize,
         /// Show full per-fact output including detail fields.
@@ -211,10 +221,10 @@ enum Commands {
         /// Restrict to a specific content field.
         #[arg(long, value_enum, default_value_t = SearchField::All)]
         field: SearchField,
-        /// Context lines around each match.
+        /// Snippet size in units of 80 extra characters after a 120-character base.
         #[arg(long, default_value_t = 2)]
         context: usize,
-        /// Max number of results.
+        /// Maximum results after filtering (at least 1).
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
@@ -226,6 +236,9 @@ enum Commands {
         /// Direct handoff lookup by session reference (bypasses search).
         #[arg(long)]
         id: Option<String>,
+        /// Only return matching handoffs for a topic. Never substitute recent sessions.
+        #[arg(long)]
+        strict: bool,
         /// Recency window in days.
         #[arg(long = "days-back", default_value_t = 14)]
         days_back: u32,
@@ -260,10 +273,16 @@ enum Commands {
         /// Restrict search to one source engine.
         #[arg(long)]
         engine: Option<SaltEngine>,
+        /// Also stream compressed Codex archives. A cold full scan can be expensive.
+        #[arg(long)]
+        include_compressed: bool,
     },
 
     /// Generate/create a session handoff markdown via LLM extraction.
-    #[command(name = "create-handoff")]
+    #[command(
+        name = "create-handoff",
+        after_help = "Set both GAAL_HANDOFF_WINDOW_START and GAAL_HANDOFF_WINDOW_END to require every Codex source timestamp inside an RFC 3339 interval (start inclusive, end exclusive). Preview and generation check the whole input. GAAL_HANDOFF_REVIEW_ONLY reports bounds with --dry-run. GAAL_HANDOFF_REVIEWED_SOURCES accepts explicitly reviewed snapshots for a matching window."
+    )]
     CreateHandoff {
         /// Session reference (or "today").
         #[arg(required = false)]
@@ -304,7 +323,7 @@ enum Commands {
         /// Preview candidates without processing.
         #[arg(long)]
         dry_run: bool,
-        /// Effort level (low, medium, high, xhigh). Overrides config.
+        /// Effort level (low, medium, high, xhigh, max, ultra). Overrides config.
         #[arg(long, value_parser = parse_effort)]
         effort: Option<String>,
     },
@@ -340,6 +359,9 @@ enum IndexCommand {
         /// Re-index even if already indexed.
         #[arg(long)]
         force: bool,
+        /// Preview the selected sources without updating SQLite, search, or markdown.
+        #[arg(long)]
+        dry_run: bool,
         /// Also generate session markdown files during backfill.
         #[arg(long)]
         with_markdown: bool,
@@ -457,6 +479,8 @@ fn run(cli: Cli) -> Result<(), GaalError> {
             engine,
             session_type,
             subagent_type,
+            turn_model,
+            effort,
             since,
             before,
             cwd,
@@ -470,6 +494,8 @@ fn run(cli: Cli) -> Result<(), GaalError> {
         } => {
             let args = gaal::commands::ls::LsArgs {
                 engine: engine.map(convert_ls_engine),
+                turn_model,
+                effort,
                 session_type: session_type.map(|st| match st {
                     SessionTypeFilter::Coordinator => "coordinator".to_string(),
                     SessionTypeFilter::Standalone => "standalone".to_string(),
@@ -498,6 +524,7 @@ fn run(cli: Cli) -> Result<(), GaalError> {
             git,
             full,
             tokens,
+            turns,
             trace,
             source,
             include_empty,
@@ -519,7 +546,11 @@ fn run(cli: Cli) -> Result<(), GaalError> {
                 tag: single_or_none("--tag", tag)?,
                 human,
             };
-            gaal::commands::inspect::run(args)
+            if turns {
+                gaal::commands::turns::run(args)
+            } else {
+                gaal::commands::inspect::run(args)
+            }
         }
         Commands::Transcript { id, force, stdout } => {
             let args = gaal::commands::transcript::TranscriptArgs {
@@ -609,6 +640,7 @@ fn run(cli: Cli) -> Result<(), GaalError> {
             query,
             id,
             days_back,
+            strict,
             limit,
             format,
             substance,
@@ -617,6 +649,7 @@ fn run(cli: Cli) -> Result<(), GaalError> {
                 query,
                 id,
                 days_back: i64::from(days_back),
+                strict,
                 limit,
                 format: convert_recall_format(format),
                 substance: i32::from(substance),
@@ -636,11 +669,16 @@ fn run(cli: Cli) -> Result<(), GaalError> {
             gaal::commands::resolve::run(args)
         }
         Commands::Salt => gaal::commands::salt::run(),
-        Commands::FindSalt { salt, engine } => {
+        Commands::FindSalt {
+            salt,
+            engine,
+            include_compressed,
+        } => {
             let salt = salt.ok_or_else(|| {
                 GaalError::ParseError("find-salt requires a salt token".to_string())
             })?;
             let args = gaal::commands::find::FindArgs {
+                include_compressed,
                 salt,
                 human,
                 engine: engine.map(convert_salt_engine_string),
@@ -687,6 +725,7 @@ fn run(cli: Cli) -> Result<(), GaalError> {
                 engine,
                 since,
                 force,
+                dry_run,
                 with_markdown,
                 output_dir,
             } => {
@@ -694,6 +733,7 @@ fn run(cli: Cli) -> Result<(), GaalError> {
                     engine: engine.map(convert_engine_string),
                     since,
                     force,
+                    dry_run,
                     with_markdown,
                     output_dir,
                 };
@@ -901,9 +941,9 @@ fn usize_to_i64(field: &str, value: usize) -> Result<i64, GaalError> {
 
 fn parse_effort(raw: &str) -> Result<String, String> {
     match raw {
-        "low" | "medium" | "high" | "xhigh" => Ok(raw.to_string()),
+        "low" | "medium" | "high" | "xhigh" | "max" | "ultra" => Ok(raw.to_string()),
         _ => Err(format!(
-            "invalid --effort value `{raw}` (valid: low, medium, high, xhigh)"
+            "invalid --effort value `{raw}` (valid: low, medium, high, xhigh, max, ultra)"
         )),
     }
 }

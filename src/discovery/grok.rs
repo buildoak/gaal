@@ -197,6 +197,11 @@ fn approved_file_fingerprint(session_dir: &Path) -> FileFingerprint {
     fingerprint
 }
 
+/// Physical bytes for repair estimates. The cursor is a hash, not a length.
+pub(crate) fn session_source_bytes(session_dir: &Path) -> u64 {
+    approved_file_fingerprint(session_dir).size
+}
+
 pub(crate) fn session_index_key(session_dir: &Path) -> u64 {
     approved_file_fingerprint(session_dir).index_key
 }

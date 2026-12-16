@@ -2,18 +2,17 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeZone, Utc};
-use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::db::queries::{
     GrokSessionMetaRecord, GrokSourceState, ParserObservationRecord, SourceArtifactRecord,
 };
 
+use super::common::redact_visible_text;
 use super::event::{ContentBlock, EventKind, SessionEvent, ToolUseEvent};
 use super::facts;
 use super::types::{Engine, ParsedSession};
@@ -957,40 +956,6 @@ fn project_tool_output(text: &str) -> String {
     format!(
         "{preview}\n\n[GAAL_TRUNCATED_TOOL_OUTPUT original_chars={char_count} retained_chars={TOOL_OUTPUT_PREVIEW_CHARS}]"
     )
-}
-
-fn redact_visible_text(text: &str) -> String {
-    static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
-    let patterns = PATTERNS.get_or_init(|| {
-        vec![
-            (
-                Regex::new(r"\b\d{8,12}:[A-Za-z0-9_-]{30,}\b").expect("telegram token regex"),
-                "[REDACTED_TELEGRAM_BOT_TOKEN]",
-            ),
-            (
-                Regex::new(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b").expect("github token regex"),
-                "[REDACTED_GITHUB_TOKEN]",
-            ),
-            (
-                Regex::new(r"\bsk-[A-Za-z0-9_-]{20,}\b").expect("api token regex"),
-                "[REDACTED_API_KEY]",
-            ),
-            (
-                Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{20,}").expect("bearer token regex"),
-                "Bearer [REDACTED_BEARER_TOKEN]",
-            ),
-            (
-                Regex::new(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b").expect("slack token regex"),
-                "[REDACTED_SLACK_TOKEN]",
-            ),
-        ]
-    });
-
-    let mut redacted = text.to_string();
-    for (pattern, replacement) in patterns {
-        redacted = pattern.replace_all(&redacted, *replacement).into_owned();
-    }
-    redacted
 }
 
 fn attach_result_status(input: &mut Value, update: &Value, status: &str) {

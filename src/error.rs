@@ -18,6 +18,9 @@ pub enum GaalError {
     /// The SQLite index does not exist yet.
     #[error("index not found; run `gaal index backfill`")]
     NoIndex,
+    /// The searchable snapshot has not caught up with committed facts.
+    #[error("search refresh pending")]
+    SearchPending,
     /// Parsing failed for user input or source data.
     #[error("parse error: {0}")]
     ParseError(String),
@@ -46,7 +49,7 @@ impl GaalError {
             Self::NoSessionsIndexed => 1,
             Self::AmbiguousId(_) => 2,
             Self::NotFound(_) => 3,
-            Self::NoIndex => 10,
+            Self::NoIndex | Self::SearchPending => 10,
             Self::ParseError(_) => 11,
             Self::Io(_) | Self::Db(_) | Self::Internal(_) | Self::Config(_) | Self::Other(_) => 1,
         }
@@ -70,6 +73,11 @@ impl GaalError {
                 "The search index does not exist yet.".to_string(),
                 "gaal index backfill".to_string(),
                 "Build the index first, then rerun the command that depends on indexed session data.".to_string(),
+            ),
+            Self::SearchPending => (
+                "A search refresh is pending. Results could be stale.".to_string(),
+                "gaal index backfill".to_string(),
+                "Wait for the current writer to finish. If it stopped, run backfill again and check gaal index status before retrying.".to_string(),
             ),
             Self::ParseError(detail) => parse_error_message(command, detail),
             Self::Io(err) => (
@@ -144,6 +152,11 @@ fn no_results_message(command: &str) -> (String, String, String) {
             "gaal ls --since 30d -H".to_string(),
             "Widen the time range, remove restrictive filters like `--tag`, or add `--all` to include short noise sessions.".to_string(),
         ),
+        "recall" => (
+            "No handoffs matched this request.".to_string(),
+            "gaal search \"your topic\" --field prompts --since 30d -H".to_string(),
+            "Check handoff coverage with `gaal index status`. Use search and inspect for source evidence, including sessions with no summary.".to_string(),
+        ),
         "search" => (
             "No indexed facts matched that search query.".to_string(),
             "gaal search \"build failure\" --since 30d -H".to_string(),
@@ -178,8 +191,8 @@ fn not_found_message(command: &str, target: &str) -> (String, String, String) {
             let session_id = &target["handoff:".len()..];
             (
                 format!("No handoff found for session `{session_id}`."),
-                format!("gaal recall --id {session_id} --format brief -H", session_id = &session_id[..session_id.len().min(8)]),
-                format!("Preview one with: `gaal create-handoff {session_id} --dry-run`; generate only when a continuity artifact is needed", session_id = &session_id[..session_id.len().min(8)]),
+                format!("gaal transcript {session_id} -H"),
+                format!("Use source evidence or preview a new handoff with `gaal create-handoff {session_id} --dry-run`."),
             )
         }
         "recall" => (
@@ -254,7 +267,7 @@ fn parse_error_message(command: &str, detail: &str) -> (String, String, String) 
                 .and_then(|rest| rest.split_whitespace().next())
                 .unwrap_or("?");
             (
-                format!("Unrecognized verb `{bad_verb}`. Valid verbs: read, wrote, ran, touched, changed, deleted."),
+                format!("Unrecognized verb `{bad_verb}`. Valid verbs: read, wrote, ran, touched, changed, installed, deleted."),
                 "gaal who ran cargo --since 7d -H".to_string(),
                 "Pick one of the listed verbs, then optionally provide a target to narrow the match.".to_string(),
             )

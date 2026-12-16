@@ -3,12 +3,14 @@ use std::path::{Path, PathBuf};
 
 use chrono::Local;
 use rusqlite::Connection;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
+use crate::commands::index::CodexSourceStamp;
 use crate::commands::inspect::resolve_one;
 use crate::config::{gaal_home, load_config};
 use crate::db::open_db_readonly;
-use crate::db::queries::SessionRow;
+use crate::db::queries::{codex_thread_id, SessionRow};
+use crate::discovery::codex::{read_codex_head, rollout_uuid};
 use crate::error::GaalError;
 use crate::output::json::print_json;
 
@@ -94,20 +96,109 @@ fn resolve_markdown_path(
     paths: &TranscriptPaths,
     force: bool,
 ) -> Result<PathBuf, GaalError> {
+    let source = Path::new(&session.jsonl_path);
+    let codex = session.engine == "codex";
+    let before = if codex {
+        CodexSourceStamp::read(source).ok()
+    } else {
+        None
+    };
+    if before.is_some() {
+        crate::source::validate_codex_source(conn, &session.id, source)?;
+    }
     if !force {
-        if paths.gaal_path.exists() && !is_stale_render(&paths.gaal_path) {
-            return Ok(paths.gaal_path.clone());
-        }
-        if let Some(external_path) = &paths.external_path {
-            if external_path.exists() && !is_stale_render(external_path) {
-                return Ok(external_path.clone());
+        if codex {
+            // Exports in markdown_output_dir are user-managed, and cannot
+            // establish freshness after a thread resumes. Only consult the
+            // private Gaal cache for Codex.
+            let thread = codex_thread_id(conn, &session.id, source)?;
+            if verified_codex_markdown(&paths.gaal_path, before.as_ref(), thread.as_deref()) {
+                if before.is_none() {
+                    eprintln!("Codex source unavailable. Using the last cached transcript.");
+                }
+                return Ok(paths.gaal_path.clone());
+            }
+        } else {
+            for cached in std::iter::once(&paths.gaal_path).chain(paths.external_path.iter()) {
+                if cached.is_file() && !is_stale_render(cached) {
+                    return Ok(cached.to_owned());
+                }
             }
         }
     }
-
     let markdown = render_markdown(session, Some(conn))?;
+    if let Some(captured) = &before {
+        if CodexSourceStamp::read(source).as_ref().ok() != Some(captured) {
+            // An ordinary append may race a render. A different thread at
+            // the same path must never receive this session's cache entry.
+            crate::source::validate_codex_source(conn, &session.id, source)?;
+        }
+    }
     write_markdown_file(&paths.gaal_path, &markdown)?;
+    if let Some(captured) = before {
+        write_source_stamp(&paths.gaal_path, source, captured)?;
+    }
     Ok(paths.gaal_path.clone())
+}
+
+/// A stable input alone is insufficient if another writer replaced the cache
+/// after rendering. Both files must still match the same published generation.
+#[derive(Serialize, Deserialize)]
+struct TranscriptStamp {
+    source: CodexSourceStamp,
+    markdown: CodexSourceStamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread_id: Option<String>,
+}
+
+pub(super) fn current_codex_markdown(path: &Path, source: &CodexSourceStamp) -> bool {
+    verified_codex_markdown(path, Some(source), None)
+}
+
+/// Without a readable source, the cached file still needs to match the
+/// published Markdown and the original thread identity in the index.
+fn verified_codex_markdown(
+    path: &Path,
+    source: Option<&CodexSourceStamp>,
+    thread: Option<&str>,
+) -> bool {
+    let recorded = fs::read(path.with_extension("md.source.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<TranscriptStamp>(&bytes).ok());
+    recorded.is_some_and(|stamp| {
+        source.is_none_or(|current| stamp.source == *current)
+            && thread.is_none_or(|id| {
+                stamp
+                    .thread_id
+                    .is_some_and(|uuid| uuid.eq_ignore_ascii_case(id))
+            })
+            && CodexSourceStamp::read(path).is_ok_and(|current| current == stamp.markdown)
+            && !is_stale_render(path)
+    })
+}
+
+/// Called only for internal Codex Markdown by transcript and index backfill.
+/// An explicit --output-dir (or configured export directory) stays Markdown-only.
+pub(super) fn write_source_stamp(
+    markdown_path: &Path,
+    source: &Path,
+    captured: CodexSourceStamp,
+) -> Result<(), GaalError> {
+    let markdown = CodexSourceStamp::read(markdown_path)?;
+    let thread_id = rollout_uuid(source)
+        .map(str::to_owned)
+        .or_else(|| read_codex_head(source).id);
+    if CodexSourceStamp::read(source).ok().as_ref() != Some(&captured) {
+        eprintln!("Source changed during transcript rendering. Retry for the latest activity.");
+        return Ok(());
+    }
+    let evidence = serde_json::to_string(&TranscriptStamp {
+        source: captured,
+        markdown,
+        thread_id,
+    })
+    .map_err(anyhow::Error::from)?;
+    write_markdown_file(&markdown_path.with_extension("md.source.json"), &evidence)
 }
 
 /// Check if a cached transcript was rendered with an older version.

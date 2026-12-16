@@ -76,6 +76,22 @@ pub struct SessionMeta {
     pub agent_nickname: Option<String>,
 }
 
+/// One native Codex turn, including turns with no commands or user prompts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CodexTurn {
+    /// Native turn ID as reported by the rollout.
+    pub turn_id: String,
+    /// Model selected for this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Reasoning effort selected for this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Timestamp of the first observed turn record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts: Option<String>,
+}
+
 /// Parsed session payload with normalized facts and counters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedSession {
@@ -83,6 +99,9 @@ pub struct ParsedSession {
     pub meta: SessionMeta,
     /// Session facts.
     pub facts: Vec<crate::model::Fact>,
+    /// Ordered native turns, distinct from the user-prompt count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub codex_turns: Vec<CodexTurn>,
     /// Aggregate input tokens (non-cached portion only).
     pub total_input_tokens: i64,
     /// Aggregate output tokens.

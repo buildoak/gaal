@@ -3,7 +3,7 @@
 //! Converts session event streams into human-readable markdown output.
 //! Uses the unified parser pipeline: JSONL → parse_events() → SessionData → markdown.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use anyhow::{bail, Result};
@@ -24,7 +24,7 @@ const DUBAI_OFFSET_SECS: i32 = 4 * 3600;
 /// Render format version. Bump when the output format changes materially
 /// (e.g., adding Agent tool result rendering, changing frontmatter fields).
 /// Cached transcripts with a different version are considered stale and re-rendered.
-pub const RENDER_VERSION: u32 = 2;
+pub const RENDER_VERSION: u32 = 3;
 
 /// Default truncation limit for turn content (chars).
 const TRUNCATION_LIMIT: usize = 100_000;
@@ -71,6 +71,24 @@ struct Turn {
     output_tokens: i64,
     cache_read_tokens: i64,
     cache_creation_tokens: i64,
+}
+
+impl Turn {
+    fn new(turn_number: i32, timestamp: &Option<String>, user_content: Vec<ContentBlock>) -> Self {
+        Self {
+            turn_number,
+            user_content,
+            assistant_content: Vec::new(),
+            timestamps: timestamp.iter().cloned().collect(),
+            timestamp_start: timestamp.clone(),
+            timestamp_end: None,
+            model: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+        }
+    }
 }
 
 /// Parsed session ready for rendering.
@@ -231,8 +249,29 @@ pub fn render_session_markdown(path: &Path) -> Result<String> {
             bail!("Grok sessions require native session-directory rendering")
         }
     };
-    let session = events_to_session_data(&events, path, engine);
+    let session = checked_session_data(&events, path, engine, None, None)?;
     Ok(session_to_markdown(&session))
+}
+
+/// A short database ID can replace the native ID in frontmatter only after
+/// validating the actual parsed stream, even if a pre-render probe succeeded.
+fn checked_session_data(
+    events: &[SessionEvent],
+    path: &Path,
+    engine: Engine,
+    conn: Option<&Connection>,
+    override_id: Option<&str>,
+) -> Result<SessionData> {
+    let mut session = events_to_session_data(events, path, engine);
+    if engine == Engine::Codex {
+        crate::source::validate_codex_identity(conn, override_id, path, Some(&session.session_id))?;
+    } else if crate::discovery::codex::rollout_uuid(path).is_some() {
+        bail!("Codex rollout identity conflicts with the parsed engine");
+    }
+    if let Some(id) = override_id {
+        session.session_id = id.to_owned();
+    }
+    Ok(session)
 }
 
 /// Render a JSONL session file to markdown, enriching subagent data from the DB.
@@ -261,11 +300,7 @@ pub fn render_session_markdown_with_db(
             bail!("Grok sessions require native session-directory rendering")
         }
     };
-    let mut session = events_to_session_data(&events, path, engine);
-
-    if let Some(sid) = override_session_id {
-        session.session_id = sid.to_string();
-    }
+    let mut session = checked_session_data(&events, path, engine, Some(conn), override_session_id)?;
 
     if session.subagent_deltas.is_empty() {
         if let Some(db_deltas) = load_subagent_deltas_from_db(conn, &session.session_id) {
@@ -329,11 +364,7 @@ pub fn render_session_activity_markdown_with_db(
             bail!("Grok sessions require native session-directory activity rendering")
         }
     };
-    let mut session = events_to_session_data(&events, path, engine);
-
-    if let Some(sid) = override_session_id {
-        session.session_id = sid.to_string();
-    }
+    let mut session = checked_session_data(&events, path, engine, conn, override_session_id)?;
 
     if session.subagent_deltas.is_empty() {
         if let Some(conn) = conn {
@@ -581,7 +612,11 @@ fn fmt_tool_annotation(name: &str, input: &Value, tool_id: &str) -> Option<ToolA
         }
         "Edit" => {
             let path = get_str(&inp, "file_path").unwrap_or("?");
-            Some(simple(format!("-> Edit: `{path}`")))
+            match (get_str(&inp, "change_type"), get_str(&inp, "move_path")) {
+                (Some("delete"), _) => Some(simple(format!("-> Delete: `{path}`"))),
+                (_, Some(dest)) => Some(simple(format!("-> Move: `{path}` to `{dest}`"))),
+                _ => Some(simple(format!("-> Edit: `{path}`"))),
+            }
         }
         "Grep" | "Glob" => {
             let pattern = get_str(&inp, "pattern").unwrap_or("?");
@@ -597,7 +632,15 @@ fn fmt_tool_annotation(name: &str, input: &Value, tool_id: &str) -> Option<ToolA
             } else {
                 cmd.to_string()
             };
-            Some(simple(format!("-> Bash: `{display}`")))
+            let outcome = match (
+                get_str(&inp, "status"),
+                inp.get("exit_code").and_then(Value::as_i64),
+            ) {
+                (Some(status), Some(exit)) => format!(" ({status}, exit {exit})"),
+                (Some(status), None) => format!(" ({status}, exit unknown)"),
+                _ => String::new(),
+            };
+            Some(simple(format!("-> Bash: `{display}`{outcome}")))
         }
         "apply_patch" => Some(simple("-> Patch (apply_patch)".to_string())),
         "Task" | "Agent" => {
@@ -849,7 +892,9 @@ fn fmt_task_block(task: &TaskInfo, result: Option<&str>, delta: Option<&Subagent
 /// Collect files read and written from all turns.
 fn collect_files(turns: &[Turn]) -> (Vec<String>, Vec<(String, String)>) {
     let mut reads = Vec::new();
-    let mut writes: Vec<(String, String)> = Vec::new();
+    // Keep the last action per path in a deterministic order. Both the
+    // visible top twenty and the handoff chunk plan depend on that order.
+    let mut writes = BTreeMap::new();
 
     for turn in turns {
         for block in &turn.assistant_content {
@@ -872,12 +917,16 @@ fn collect_files(turns: &[Turn]) -> (Vec<String>, Vec<(String, String)>) {
                 }
                 "Write" => {
                     if let Some(path) = get_str(input, "file_path") {
-                        writes.push((path.to_string(), "created".to_string()));
+                        writes.insert(path.to_string(), "created".to_string());
                     }
                 }
                 "Edit" => {
                     if let Some(path) = get_str(input, "file_path") {
-                        writes.push((path.to_string(), "edited".to_string()));
+                        let action = match get_str(input, "change_type") {
+                            Some("delete") => "deleted",
+                            _ => "edited",
+                        };
+                        writes.insert(path.to_string(), action.to_string());
                     }
                 }
                 _ => {}
@@ -885,25 +934,19 @@ fn collect_files(turns: &[Turn]) -> (Vec<String>, Vec<(String, String)>) {
         }
     }
 
-    // Dedupe writes, keep last action.
-    let mut seen: HashMap<String, String> = HashMap::new();
-    for (path, action) in &writes {
-        seen.insert(path.clone(), action.clone());
-    }
-    let writes_deduped: Vec<(String, String)> = seen.into_iter().collect();
-
-    (reads, writes_deduped)
+    (reads, writes.into_iter().collect())
 }
 
 /// Collect bash commands from all turns.
 fn collect_commands(turns: &[Turn]) -> Vec<String> {
     let mut commands = Vec::new();
+    let mut seen = BTreeSet::new();
     for turn in turns {
         for block in &turn.assistant_content {
             if let ContentBlock::ToolUse { name, input, .. } = block {
                 if matches!(name.as_str(), "Bash" | "exec_command") {
                     if let Some(cmd) = get_str(input, "command").or_else(|| get_str(input, "cmd")) {
-                        if !commands.contains(&cmd.to_string()) {
+                        if seen.insert(cmd) {
                             commands.push(cmd.to_string());
                         }
                     }
@@ -1018,7 +1061,11 @@ fn extract_open_threads(turns: &[Turn]) -> Vec<String> {
 ///
 /// Replaces the old `parse_jsonl_to_session` — works with both Claude and
 /// Codex events since both emit the same `SessionEvent` types.
-fn events_to_session_data(events: &[SessionEvent], path: &Path, engine: Engine) -> SessionData {
+fn events_to_session_data<'a>(
+    events: &'a [SessionEvent],
+    path: &Path,
+    engine: Engine,
+) -> SessionData {
     let mut session_id: Option<String> = None;
     let mut summary: Option<String> = None;
     let mut timestamps: Vec<String> = Vec::new();
@@ -1033,6 +1080,8 @@ fn events_to_session_data(events: &[SessionEvent], path: &Path, engine: Engine) 
     let mut turns: Vec<Turn> = Vec::new();
     let mut current_turn: Option<Turn> = None;
     let mut turn_number = 0i32;
+    let mut native_turn = None;
+    let mut native_indices = HashMap::new();
 
     // Subagent tracking.
     let mut subagent_deltas_map: HashMap<String, SubagentDelta> = HashMap::new();
@@ -1045,6 +1094,32 @@ fn events_to_session_data(events: &[SessionEvent], path: &Path, engine: Engine) 
         if let Some(ts) = &event.timestamp {
             timestamps.push(ts.clone());
         }
+
+        // Late native completions belong to their original task. If that
+        // task had no prompt or earlier activity, give it its own turn.
+        let mut attach_tool = |owner: Option<&'a str>, block: ContentBlock| {
+            if engine != Engine::Codex && current_turn.is_none() {
+                return;
+            }
+            let mut new_turn = || {
+                turn_number += 1;
+                Turn::new(turn_number, &event.timestamp, Vec::new())
+            };
+            let turn = if let Some(id) = owner.filter(|id| Some(*id) != native_turn) {
+                let index = native_indices.entry(id).or_insert_with(|| {
+                    turns.push(new_turn());
+                    turns.len() - 1
+                });
+                &mut turns[*index]
+            } else {
+                current_turn.get_or_insert_with(new_turn)
+            };
+            if let Some(ts) = &event.timestamp {
+                turn.timestamps.push(ts.clone());
+                turn.timestamp_end = Some(ts.clone());
+            }
+            turn.assistant_content.push(block);
+        };
 
         match &event.kind {
             EventKind::Meta {
@@ -1138,37 +1213,13 @@ fn events_to_session_data(events: &[SessionEvent], path: &Path, engine: Engine) 
                     }
                 }
 
-                current_turn = Some(Turn {
-                    turn_number,
-                    user_content: user_blocks,
-                    assistant_content: Vec::new(),
-                    timestamps: event.timestamp.iter().cloned().collect(),
-                    timestamp_start: event.timestamp.clone(),
-                    timestamp_end: None,
-                    model: None,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    cache_read_tokens: 0,
-                    cache_creation_tokens: 0,
-                });
+                current_turn = Some(Turn::new(turn_number, &event.timestamp, user_blocks));
             }
 
             EventKind::AssistantMessage { content, model, .. } => {
                 if current_turn.is_none() {
                     turn_number += 1;
-                    current_turn = Some(Turn {
-                        turn_number,
-                        user_content: Vec::new(),
-                        assistant_content: Vec::new(),
-                        timestamps: event.timestamp.iter().cloned().collect(),
-                        timestamp_start: event.timestamp.clone(),
-                        timestamp_end: None,
-                        model: None,
-                        input_tokens: 0,
-                        output_tokens: 0,
-                        cache_read_tokens: 0,
-                        cache_creation_tokens: 0,
-                    });
+                    current_turn = Some(Turn::new(turn_number, &event.timestamp, Vec::new()));
                 }
 
                 if let Some(m) = model {
@@ -1256,21 +1307,47 @@ fn events_to_session_data(events: &[SessionEvent], path: &Path, engine: Engine) 
                 }
             }
 
-            // For Claude, ToolUse events are already inside AssistantMessage
-            // content blocks. For Codex, they arrive as standalone events and
-            // must be injected into the current turn's assistant_content.
-            EventKind::ToolUse(tool_event) => {
-                if let Some(ref mut turn) = current_turn {
-                    if let Some(ts) = &event.timestamp {
-                        turn.timestamps.push(ts.clone());
-                        turn.timestamp_end = Some(ts.clone());
+            EventKind::CodexTurn(turn) => {
+                // A new native task may start with tools and no user message.
+                // Close the previous turn once, preserving repeated contexts
+                // from the same task and the owner of late completions.
+                let id = turn.turn_id.as_str();
+                if let Some(previous) = native_turn.replace(id).filter(|old| *old != id) {
+                    if let Some(finished) = current_turn.take() {
+                        native_indices.insert(previous, turns.len());
+                        turns.push(finished);
                     }
-                    turn.assistant_content.push(ContentBlock::ToolUse {
+                }
+            }
+            EventKind::ToolCallMirror => {}
+            EventKind::CommandExecution {
+                command,
+                exit_code,
+                execution,
+            } => {
+                attach_tool(
+                    execution.turn_id.as_deref(),
+                    ContentBlock::ToolUse {
+                        name: "exec_command".to_owned(),
+                        input: serde_json::json!({"cmd": command, "status": execution.status, "exit_code": exit_code}),
+                        id: execution.id.clone(),
+                    },
+                );
+            }
+
+            EventKind::ToolUse(tool_event) | EventKind::ObservedTool(tool_event, _) => {
+                let owner = match &event.kind {
+                    EventKind::ObservedTool(_, turn_id) => turn_id.as_deref(),
+                    _ => None,
+                };
+                attach_tool(
+                    owner,
+                    ContentBlock::ToolUse {
                         name: tool_event.name.clone(),
                         input: tool_event.input.clone(),
                         id: tool_event.id.clone(),
-                    });
-                }
+                    },
+                );
             }
 
             EventKind::SubagentCompletion { .. } | EventKind::StopSignal { .. } => {}
@@ -1347,17 +1424,12 @@ fn events_to_session_data(events: &[SessionEvent], path: &Path, engine: Engine) 
     subagent_deltas.sort_by(|a, b| {
         let a_min = a.timestamps.iter().min().cloned().unwrap_or_default();
         let b_min = b.timestamps.iter().min().cloned().unwrap_or_default();
-        a_min.cmp(&b_min)
+        a_min.cmp(&b_min).then_with(|| a.agent_id.cmp(&b.agent_id))
     });
 
-    let fallback_id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unknown")
-        .to_string();
-
     SessionData {
-        session_id: session_id.unwrap_or(fallback_id),
+        session_id: session_id
+            .unwrap_or_else(|| crate::parser::common::fallback_session_id(path, engine)),
         summary,
         engine,
         turns,
@@ -2716,7 +2788,7 @@ fn render_subagent_activity(
         // Tool call breakdown.
         if !agent.tool_counts.is_empty() {
             let mut sorted: Vec<(&String, &usize)> = agent.tool_counts.iter().collect();
-            sorted.sort_by(|a, b| b.1.cmp(a.1));
+            sorted.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
             let parts: Vec<String> = sorted
                 .iter()
                 .map(|(name, count)| format!("{count} {name}"))
@@ -3211,6 +3283,30 @@ mod tests {
         assert!(rendered.has_activity);
         assert!(rendered.markdown.contains("included at since"));
         assert!(!rendered.markdown.contains("excluded at before"));
+    }
+
+    #[test]
+    fn rendered_file_summary_has_stable_membership_and_keeps_last_action() {
+        // Only twenty paths are printed. Random map order previously changed
+        // which files were visible and changed handoff estimates across runs.
+        let mut turn = Turn::new(1, &None, vec![]);
+        for n in (0..31).rev() {
+            turn.assistant_content.push(ContentBlock::ToolUse {
+                id: format!("id-{n}"),
+                name: "Write".into(),
+                input: serde_json::json!({"file_path": format!("{n:02}-{}", "x".repeat(n))}),
+            });
+        }
+        turn.assistant_content.push(ContentBlock::ToolUse {
+            id: "delete".into(),
+            name: "Edit".into(),
+            input: serde_json::json!({"file_path":"01-x", "change_type":"delete"}),
+        });
+        let (_, writes) = collect_files(&[turn]);
+        assert_eq!(writes.len(), 31);
+        assert!(writes.is_sorted());
+        assert_eq!(writes[1], ("01-x".to_string(), "deleted".to_string()));
+        assert_eq!(writes[19].0, format!("19-{}", "x".repeat(19)));
     }
 
     fn test_turn(ts: &str, text: &str) -> Turn {

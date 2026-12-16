@@ -128,18 +128,15 @@ pub fn extract_subagent_summaries(parent_jsonl: &Path) -> Result<Vec<SubagentMet
 }
 
 pub fn extract_codex_spawn_summaries(parent_jsonl: &Path) -> Result<Vec<SubagentMeta>> {
-    let file = File::open(parent_jsonl)?;
-    let reader = BufReader::new(file);
+    let reader = crate::source::open_jsonl(parent_jsonl)?;
+    let mut scope = crate::parser::codex::CodexScope::for_path(parent_jsonl);
     let mut pending_spawns: HashMap<String, (Option<String>, String)> = HashMap::new();
     let mut pending_closes: HashMap<String, String> = HashMap::new();
     let mut by_agent_id: HashMap<String, SubagentMeta> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
 
     for line in reader.lines() {
-        let line = match line {
-            Ok(line) => line,
-            Err(_) => continue,
-        };
+        let line = line?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -149,6 +146,43 @@ pub fn extract_codex_spawn_summaries(parent_jsonl: &Path) -> Result<Vec<Subagent
             Ok(record) => record,
             Err(_) => continue,
         };
+        if !scope.accepts(&record) {
+            continue;
+        }
+        // Newer CLI traces can carry child lifecycle events without separate
+        // spawn_agent function_call/output records. Join only by native ID.
+        let payload = &record["payload"];
+        let item = &payload["item"];
+        if record["type"] == "event_msg"
+            && payload["type"] == "item_completed"
+            && item["type"] == "SubAgentActivity"
+        {
+            let Some(child) = item["agent_thread_id"].as_str().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            let kind = item["kind"].as_str().unwrap_or("");
+            if kind == "started" && !by_agent_id.contains_key(child) {
+                order.push(child.into());
+                by_agent_id.insert(
+                    child.into(),
+                    SubagentMeta {
+                        agent_id: child.to_string(),
+                        prompt: String::new(),
+                        description: item["agent_path"].as_str().unwrap_or_default().to_owned(),
+                        status: "unknown".to_string(),
+                        total_tokens: 0,
+                        total_duration_ms: 0,
+                        total_tool_use_count: 0,
+                        subagent_type: None,
+                    },
+                );
+            } else if matches!(kind, "completed" | "failed" | "cancelled") {
+                if let Some(meta) = by_agent_id.get_mut(child) {
+                    meta.status = kind.into();
+                }
+            }
+            continue;
+        }
         if record.get("type").and_then(Value::as_str) != Some("response_item") {
             continue;
         }
@@ -315,25 +349,28 @@ mod tests {
     use super::*;
     use std::fs;
 
+    fn parse_fixture(
+        parser: fn(&Path) -> Result<Vec<SubagentMeta>>,
+        jsonl: &str,
+    ) -> Vec<SubagentMeta> {
+        let path = std::env::temp_dir().join(format!(
+            "gaal-parent-parser-{}-{}.jsonl",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::write(&path, jsonl).expect("write jsonl");
+        let result = parser(&path);
+        fs::remove_file(path).expect("remove fixture");
+        result.expect("parse")
+    }
+
     #[test]
     fn prefers_description_field_when_present() {
-        let dir = std::env::temp_dir().join(format!(
-            "gaal-parent-parser-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        let path = dir.join("parent.jsonl");
-        fs::write(
-            &path,
+        let summaries = parse_fixture(
+            extract_subagent_summaries,
             r#"{"toolUseResult":{"agentId":"agent-1","description":"Short description","prompt":"prompt fallback","status":"completed","totalTokens":1,"totalDurationMs":2,"totalToolUseCount":3,"usage":{}}}
 "#,
-        )
-        .expect("write jsonl");
-
-        let summaries = extract_subagent_summaries(&path).expect("parse");
+        );
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].description, "Short description");
         assert_eq!(summaries[0].subagent_type, None);
@@ -341,23 +378,11 @@ mod tests {
 
     #[test]
     fn falls_back_to_prompt_when_description_missing() {
-        let dir = std::env::temp_dir().join(format!(
-            "gaal-parent-parser-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        let path = dir.join("parent.jsonl");
-        fs::write(
-            &path,
+        let summaries = parse_fixture(
+            extract_subagent_summaries,
             r#"{"toolUseResult":{"agentId":"agent-2","prompt":"Investigate the API failure in detail","status":"completed","totalTokens":1,"totalDurationMs":2,"totalToolUseCount":3,"usage":{}}}
 "#,
-        )
-        .expect("write jsonl");
-
-        let summaries = extract_subagent_summaries(&path).expect("parse");
+        );
         assert_eq!(summaries.len(), 1);
         assert_eq!(
             summaries[0].description,
@@ -368,26 +393,14 @@ mod tests {
 
     #[test]
     fn extracts_subagent_type_from_tool_use_input() {
-        let dir = std::env::temp_dir().join(format!(
-            "gaal-parent-parser-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        let path = dir.join("parent.jsonl");
         // Line 1: Agent tool_use with subagent_type in input
         // Line 2: toolUseResult with matching prompt
-        fs::write(
-            &path,
+        let summaries = parse_fixture(
+            extract_subagent_summaries,
             r#"{"message":{"content":[{"type":"tool_use","name":"Agent","id":"toolu_1","input":{"prompt":"Build the auth module","subagent_type":"gsd-heavy"}}]}}
 {"toolUseResult":{"agentId":"agent-gsd1","prompt":"Build the auth module","status":"completed","totalTokens":500,"totalDurationMs":1000,"totalToolUseCount":10,"usage":{}}}
 "#,
-        )
-        .expect("write jsonl");
-
-        let summaries = extract_subagent_summaries(&path).expect("parse");
+        );
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].subagent_type.as_deref(), Some("gsd-heavy"));
         assert_eq!(summaries[0].description, "Build the auth module");
@@ -395,27 +408,15 @@ mod tests {
 
     #[test]
     fn extracts_codex_spawn_agent_summaries() {
-        let dir = std::env::temp_dir().join(format!(
-            "gaal-parent-parser-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        let path = dir.join("parent.jsonl");
-        fs::write(
-            &path,
+        let summaries = parse_fixture(
+            extract_codex_spawn_summaries,
             concat!(
                 "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"spawn_agent\",\"call_id\":\"call_spawn\",\"arguments\":\"{\\\"agent_type\\\":\\\"explorer\\\",\\\"message\\\":\\\"Investigate the failing index path\\\"}\"}}\n",
                 "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"call_spawn\",\"output\":\"{\\\"agent_id\\\":\\\"019d2e57-8e18-7851-bbc1-93c2458fb749\\\",\\\"nickname\\\":\\\"Herschel\\\"}\"}}\n",
                 "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"close_agent\",\"call_id\":\"call_close\",\"arguments\":\"{\\\"target\\\":\\\"019d2e57-8e18-7851-bbc1-93c2458fb749\\\"}\"}}\n",
                 "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"call_close\",\"output\":\"{\\\"previous_status\\\":{\\\"completed\\\":\\\"done\\\"}}\"}}\n"
             ),
-        )
-        .expect("write jsonl");
-
-        let summaries = extract_codex_spawn_summaries(&path).expect("parse");
+        );
         assert_eq!(summaries.len(), 1);
         assert_eq!(
             summaries[0].agent_id,

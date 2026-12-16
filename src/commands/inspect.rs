@@ -175,7 +175,10 @@ pub fn run(args: InspectArgs) -> Result<(), GaalError> {
     Ok(())
 }
 
-fn resolve_sessions(conn: &Connection, args: &InspectArgs) -> Result<Vec<SessionRow>, GaalError> {
+pub(crate) fn resolve_sessions(
+    conn: &Connection,
+    args: &InspectArgs,
+) -> Result<Vec<SessionRow>, GaalError> {
     if let Some(raw_ids) = &args.ids {
         let ids = split_csv(raw_ids);
         if ids.is_empty() {
@@ -265,7 +268,11 @@ pub(crate) fn load_session_by_exact_id(
     conn: &Connection,
     id: &str,
 ) -> Result<SessionRow, GaalError> {
-    get_session(conn, id)?.ok_or_else(|| GaalError::NotFound(id.to_string()))
+    let mut row = get_session(conn, id)?.ok_or_else(|| GaalError::NotFound(id.to_string()))?;
+    row.jsonl_path = crate::source::current_path(&row.engine, &row.jsonl_path)
+        .to_string_lossy()
+        .into_owned();
+    Ok(row)
 }
 
 fn build_inspect_data(
@@ -623,7 +630,7 @@ fn collect_files(facts: &[Fact], mode: FilesMode) -> FileOps {
     }
 }
 
-fn collect_commands(facts: &[Fact]) -> Vec<CommandEntry> {
+pub(super) fn collect_commands(facts: &[Fact]) -> Vec<CommandEntry> {
     let mut out = Vec::new();
     for fact in facts {
         if !matches!(fact.fact_type, FactType::Command) {
@@ -637,6 +644,8 @@ fn collect_commands(facts: &[Fact]) -> Vec<CommandEntry> {
             .unwrap_or_else(|| "".to_string());
         out.push(CommandEntry {
             cmd,
+            execution: fact.execution.clone(),
+            success: fact.success,
             exit_code: fact.exit_code,
             ts: fact.ts.clone(),
         });
@@ -664,10 +673,11 @@ fn collect_errors(facts: &[Fact]) -> Vec<ErrorEntry> {
                 ts: fact.ts.clone(),
             };
             let key = (dedup_cmd, entry.exit_code);
-            if let Some(idx) = seen.get(&key).copied() {
+            // Pair only this error with its pending command. Two separate
+            // executions of the same failing command are two real errors.
+            if let Some(idx) = seen.remove(&key) {
                 out[idx] = entry;
             } else {
-                seen.insert(key, out.len());
                 out.push(entry);
             }
             continue;
@@ -811,7 +821,10 @@ fn is_edit_fact(fact: &Fact) -> bool {
         return false;
     };
 
-    parsed.get("old_string").is_some()
+    matches!(
+        parsed.get("change_type").and_then(Value::as_str),
+        Some("update" | "delete")
+    ) || parsed.get("old_string").is_some()
         || parsed.get("replace_all").is_some()
         || parsed.get("oldText").is_some()
         || parsed.get("newText").is_some()
@@ -1154,14 +1167,7 @@ fn print_human(records: &[InspectData], args: &InspectArgs) {
             // Show commands: when explicitly requested OR --full
             let show_commands = args.commands || args.full;
             if show_commands && !record.commands.is_empty() {
-                println!("Commands:");
-                for cmd in &record.commands {
-                    let exit = cmd
-                        .exit_code
-                        .map(|code| code.to_string())
-                        .unwrap_or_else(|| "unknown".to_string());
-                    println!("  $ {} (exit {})", cmd.cmd, exit);
-                }
+                print_commands(&record.commands);
             }
 
             // Show errors: when explicitly requested OR --full
@@ -1258,6 +1264,31 @@ fn print_human(records: &[InspectData], args: &InspectArgs) {
     }
 }
 
+pub(super) fn print_commands(commands: &[CommandEntry]) {
+    println!("Commands:");
+    for cmd in commands {
+        let exit = cmd
+            .exit_code
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        if let Some(execution) = &cmd.execution {
+            println!(
+                "  $ {} ({} · exit {} · {})",
+                cmd.cmd, execution.status, exit, execution.id
+            );
+        } else if cmd.exit_code.is_none() {
+            let outcome = match cmd.success {
+                Some(true) => "succeeded",
+                Some(false) => "failed",
+                None => "outcome unknown",
+            };
+            println!("  $ {} ({outcome})", cmd.cmd);
+        } else {
+            println!("  $ {} (exit {})", cmd.cmd, exit);
+        }
+    }
+}
+
 fn print_path_group(title: &str, values: &[String]) {
     if values.is_empty() {
         return;
@@ -1291,6 +1322,7 @@ mod tests {
         exit_code: Option<i32>,
     ) -> Fact {
         Fact {
+            execution: None,
             id: None,
             session_id: "sess".to_string(),
             ts: "2026-03-07T10:00:00Z".to_string(),
@@ -1337,6 +1369,7 @@ mod tests {
     #[test]
     fn collect_errors_preserves_unknown_error_exit_code() {
         let facts = vec![Fact {
+            execution: None,
             id: None,
             session_id: "sess".to_string(),
             ts: "2026-03-07T10:00:00Z".to_string(),

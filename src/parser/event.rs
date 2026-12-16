@@ -1,5 +1,8 @@
 use serde_json::Value;
 
+use super::types::CodexTurn;
+use crate::model::fact::ExecutionMeta;
+
 #[derive(Debug, Clone)]
 pub struct SessionEvent {
     pub timestamp: Option<String>,
@@ -25,6 +28,19 @@ pub enum EventKind {
         model: Option<String>,
         stop_reason: Option<String>,
     },
+    /// Native turn start or metadata update, independent of prompt counting.
+    CodexTurn(CodexTurn),
+    /// One observed process, distinct from its outer tool invocation.
+    CommandExecution {
+        command: String,
+        exit_code: Option<i32>,
+        execution: ExecutionMeta,
+    },
+    /// Path-only file or child-session evidence, not a new tool invocation.
+    /// The optional native turn ID can precede the currently active task.
+    ObservedTool(ToolUseEvent, Option<String>),
+    /// A tool call whose evidence is supplied by a matching native item.
+    ToolCallMirror,
     ToolUse(ToolUseEvent),
     ToolResult {
         tool_use_id: String,

@@ -2,10 +2,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use gaal::parser::{codex, ContentBlock, EventKind, SessionEvent};
 use serde_json::{json, Value};
+
+#[path = "codex_identity.rs"]
+mod codex_identity;
+#[path = "codex_sources.rs"]
+mod codex_sources;
 
 const ROOT_ID: &str = "019f0000-0000-7000-8000-000000000011";
 const CHILD_ID: &str = "019f0000-0000-7000-8000-000000000012";
@@ -14,12 +18,9 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("gaal-codex-{}-{nonce}", std::process::id()));
-        fs::create_dir_all(&root).unwrap();
+        // Parallel test threads can receive the same wall-clock timestamp.
+        let root = std::env::temp_dir().join(format!("gaal-codex-{:x}", rand::random::<u128>()));
+        fs::create_dir(&root).unwrap();
         Self(root)
     }
 }
@@ -216,12 +217,20 @@ fn modern_codex_root_and_child_conversations_exclude_setup_and_mirrors() {
 }
 
 fn cli(scratch: &Scratch, args: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_gaal"))
+    cli_with_codex_home(scratch, None, args)
+}
+
+fn cli_with_codex_home(scratch: &Scratch, codex_home: Option<&Path>, args: &[&str]) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gaal"));
+    command
         .args(args)
         .env("HOME", scratch.0.join("home"))
-        .env("GAAL_HOME", scratch.0.join("gaal"))
-        .output()
-        .unwrap();
+        .env_remove("CODEX_HOME")
+        .env("GAAL_HOME", scratch.0.join("gaal"));
+    if let Some(path) = codex_home {
+        command.env("CODEX_HOME", path);
+    }
+    let output = command.output().unwrap();
     assert!(
         output.status.success(),
         "{args:?}: stdout={} stderr={}",

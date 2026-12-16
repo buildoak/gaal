@@ -9,8 +9,8 @@
 [llm]
 # Default engine for LLM operations (codex, claude)
 default_engine = "codex"
-# Default model identifier (via agent-mux: --engine codex --model gpt-5.4-mini)
-default_model = "gpt-5.4-mini"
+# Default model identifier (via agent-mux: --engine codex --model gpt-6-luna)
+default_model = "gpt-6-luna"
 # Timeout in seconds for LLM invocations
 timeout_secs = 120
 

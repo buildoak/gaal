@@ -60,6 +60,32 @@ impl FromStr for FactType {
     }
 }
 
+/// Native Codex execution identity and terminal state. No captured process output.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionMeta {
+    /// Codex item ID, unique within the source thread.
+    pub id: String,
+    /// Native thread ID of the execution.
+    pub thread_id: String,
+    /// Native turn ID, distinct from Gaal's conversation turn number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    /// Model reported for this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Reasoning effort reported for this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Working directory at execution time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Native terminal status, or unknown if not reported.
+    pub status: String,
+    /// Wall time in milliseconds if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
 /// A normalized atomic event extracted from a session.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Fact {
@@ -87,4 +113,7 @@ pub struct Fact {
     /// Optional success flag.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub success: Option<bool>,
+    /// Native metadata for a confirmed execution, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecutionMeta>,
 }

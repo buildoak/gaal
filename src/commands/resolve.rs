@@ -124,7 +124,9 @@ fn compute_paths_from_home(
 
     Ok(ResolvedPaths {
         artifact_id,
-        jsonl_path: session.jsonl_path.clone(),
+        jsonl_path: crate::source::current_path(&session.engine, &session.jsonl_path)
+            .to_string_lossy()
+            .into_owned(),
         transcript_path: transcript_path
             .as_ref()
             .map(|path| path.to_string_lossy().to_string()),

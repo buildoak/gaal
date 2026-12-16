@@ -56,12 +56,24 @@ pub fn is_grok_alias(value: &str) -> bool {
     value.len() == 8 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// Match a complete canonical UUID, excluding short aliases and other IDs.
+pub(crate) fn is_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
 /// Return the filename/session-display identifier used for derived artifacts.
 ///
 /// Claude, Gemini, and agy keep the historic first-8 convention. Codex session
-/// IDs are already shortened during discovery. Hermes and Grok keep full
+/// IDs use the discovery suffix even when rendering a raw UUID. Hermes and Grok keep full
 /// sanitized IDs for artifacts; their short IDs live in the alias registry.
 pub fn session_artifact_id(engine: &str, id: &str) -> String {
+    if engine == "codex" && is_uuid(id) {
+        return crate::discovery::codex::truncate_codex_id(id);
+    }
     let sanitized = sanitize_filename(id);
     if matches!(engine, "hermes" | "grok") {
         sanitized
@@ -128,6 +140,15 @@ mod tests {
             "019f46d3-79f7-74a2-a11c-0d1df7cc19be"
         );
         assert_eq!(session_artifact_id("claude", "abcdef123456"), "abcdef12");
+    }
+
+    #[test]
+    fn codex_artifacts_use_the_discovery_suffix_only_for_full_uuids() {
+        let uuid = "019f0000-0000-7000-8000-000012345678";
+        assert_eq!(session_artifact_id("codex", uuid), "12345678");
+        assert_eq!(session_artifact_id("codex", "12345678"), "12345678");
+        assert_eq!(session_artifact_id("claude", uuid), "019f0000");
+        assert_eq!(session_artifact_id("codex", "legacy-id"), "legacy-i");
     }
 
     #[test]

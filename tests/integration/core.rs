@@ -67,6 +67,7 @@ fn fact(
     detail: Option<&str>,
 ) -> Fact {
     Fact {
+        execution: None,
         id: None,
         session_id: session_id.to_string(),
         ts: ts.to_string(),
@@ -241,6 +242,7 @@ fn fact_insert_and_query_roundtrip() {
             Some("cargo test --quiet"),
         ),
         Fact {
+            execution: None,
             id: None,
             session_id: session.id.clone(),
             ts: "2026-03-01T11:00:15Z".to_string(),

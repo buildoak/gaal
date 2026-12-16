@@ -7,9 +7,9 @@ use clap::{Args, ValueEnum};
 use rusqlite::Connection;
 use serde::Serialize;
 
+use crate::commands::handoff::coverage::{self, Coverage, State};
 use crate::commands::inspect::{find_latest_session_id, find_session_ids_by_prefix};
-use crate::db::open_db_readonly;
-use crate::db::queries::{get_facts, get_handoff};
+use crate::db::queries::get_facts;
 use crate::error::GaalError;
 use crate::model::{Fact, FactType, HandoffRecord};
 use crate::output::json::print_json;
@@ -21,7 +21,11 @@ pub struct RecallArgs {
     pub query: Option<String>,
     /// Direct handoff lookup by session reference. Bypasses semantic search.
     /// Supports full IDs, unique prefixes, aliases, and `latest`. Mutually exclusive with QUERY.
+    #[arg(long)]
     pub id: Option<String>,
+    /// Suppress unrelated recent handoffs on a query miss.
+    #[arg(long)]
+    pub strict: bool,
     /// Recency window in days.
     #[arg(long, default_value_t = 14)]
     pub days_back: i64,
@@ -56,9 +60,12 @@ pub enum RecallFormat {
 #[derive(Debug, Clone)]
 struct RecallSession {
     handoff: HandoffRecord,
+    snapshot: Option<String>,
+    markdown: Option<String>,
     display_id: String,
-    started_at: String,
-    session_date: NaiveDate,
+    session_date: Option<NaiveDate>,
+    ranked_at: DateTime<Utc>,
+    coverage: Coverage,
     project_tokens: HashSet<String>,
     keyword_tokens: HashSet<String>,
     headline_tokens: HashSet<String>,
@@ -67,6 +74,7 @@ struct RecallSession {
 #[derive(Debug, Clone)]
 struct ScoredSession {
     session: RecallSession,
+    match_kind: &'static str,
     score: f64,
 }
 
@@ -82,6 +90,12 @@ struct RecallSummary {
     substance: i32,
     duration_minutes: i32,
     score: f64,
+    match_kind: &'static str,
+    generated_at: Option<String>,
+    #[serde(flatten)]
+    coverage: Coverage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_hint: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -131,18 +145,17 @@ pub fn run(args: RecallArgs) -> Result<(), GaalError> {
         return Ok(());
     }
 
-    let conn = open_db_readonly()?;
-    let sessions = load_all_handoffs(&conn)?;
+    let conn = crate::db::open_preview_db()?;
+    let sessions = load_handoffs(&conn, None)?;
     if sessions.is_empty() {
         return Err(GaalError::NoResults);
     }
 
     let min_substance = args.substance.clamp(0, 3);
-    let known_projects = collect_known_project_tokens(&sessions);
-    let query_tokens = tokenize_query(args.query.as_deref(), &known_projects);
+    let query_tokens = tokenize_query(args.query.as_deref());
     let mut ranked = score_sessions(&sessions, &query_tokens, args.days_back, min_substance);
 
-    if ranked.is_empty() {
+    if ranked.is_empty() && !args.strict {
         ranked = fallback_recent_substantive(&sessions, min_substance, args.limit);
     } else if ranked.len() > args.limit {
         ranked.truncate(args.limit);
@@ -152,17 +165,12 @@ pub fn run(args: RecallArgs) -> Result<(), GaalError> {
         return Err(GaalError::NoResults);
     }
 
-    match args.format {
-        RecallFormat::Summary => render_summary(&ranked, args.human),
-        RecallFormat::Brief => render_brief(&ranked, args.human),
-        RecallFormat::Handoff => render_handoff(&ranked, args.human),
-        RecallFormat::Full => render_full(&conn, &ranked, args.human),
-    }
+    render_selected(&conn, ranked, &args)
 }
 
 /// Direct handoff retrieval by session ID. Bypasses semantic search entirely.
 fn run_by_id(raw_id: &str, args: &RecallArgs) -> Result<(), GaalError> {
-    let conn = open_db_readonly()?;
+    let conn = crate::db::open_preview_db()?;
 
     // Resolve the session ID: support `latest` and prefix matching
     let session_id = if raw_id == "latest" {
@@ -176,49 +184,166 @@ fn run_by_id(raw_id: &str, args: &RecallArgs) -> Result<(), GaalError> {
         }
     };
 
-    // Look up the handoff for this session
-    let handoff = get_handoff(&conn, &session_id)?;
-    let Some(handoff) = handoff else {
-        return Err(GaalError::NotFound(format!("handoff:{session_id}")));
-    };
-
-    // Build a started_at from the sessions table for date display
-    let (started_at, engine): (String, String) = conn
-        .query_row(
-            "SELECT started_at, engine FROM sessions WHERE id = ?1",
-            [&session_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap_or_else(|_| (String::new(), String::new()));
-    let session_date = parse_session_date(&started_at).unwrap_or_else(|| Utc::now().date_naive());
-    let display_id = crate::db::queries::display_id_for_session(&conn, &engine, &session_id)
-        .unwrap_or_else(|_| session_id.chars().take(8).collect());
-
-    let recall_session = RecallSession {
-        handoff,
-        display_id,
-        started_at,
-        session_date,
-        project_tokens: HashSet::new(),
-        keyword_tokens: HashSet::new(),
-        headline_tokens: HashSet::new(),
-    };
+    let session = load_handoffs(&conn, Some(&session_id))?
+        .pop()
+        .ok_or_else(|| GaalError::NotFound(format!("handoff:{session_id}")))?;
     let scored = ScoredSession {
-        session: recall_session,
+        session,
         score: 0.0,
+        match_kind: "direct_id",
     };
-    let ranked = vec![scored];
+    render_selected(&conn, vec![scored], args)
+}
 
+/// Read each selected document at most once. The bytes verified here are
+/// exactly the ones returned in handoff/full output. Fleet statistics can
+/// still report source coverage without opening every Markdown file.
+fn render_selected(
+    conn: &Connection,
+    mut ranked: Vec<ScoredSession>,
+    args: &RecallArgs,
+) -> Result<(), GaalError> {
+    let serve_body = matches!(args.format, RecallFormat::Handoff | RecallFormat::Full);
+    for row in &mut ranked {
+        let selected = &mut row.session;
+        if !serve_body && selected.snapshot.is_none() {
+            continue;
+        }
+        let text = read_handoff_markdown(&selected.handoff);
+        if let Some(expected) = selected.snapshot.as_deref() {
+            let verified = text.as_deref().is_some_and(|content| {
+                coverage::document_matches(
+                    content,
+                    &selected.handoff.session_id,
+                    selected.handoff.generated_at.as_deref(),
+                    expected,
+                )
+            });
+            if !verified {
+                if selected.coverage.coverage == State::Current {
+                    selected.coverage.coverage = State::Unknown;
+                }
+                selected.coverage.coverage_reason = "artifact_unavailable_or_mismatched";
+                continue;
+            }
+        }
+        if serve_body {
+            selected.markdown = text;
+        }
+    }
     match args.format {
         RecallFormat::Summary => render_summary(&ranked, args.human),
         RecallFormat::Brief => render_brief(&ranked, args.human),
-        RecallFormat::Handoff => render_handoff(&ranked, args.human),
-        RecallFormat::Full => render_full(&conn, &ranked, args.human),
+        RecallFormat::Handoff => render_handoff(&mut ranked, args.human),
+        RecallFormat::Full => render_full(conn, &mut ranked, args.human),
     }
 }
 
-fn load_all_handoffs(conn: &Connection) -> Result<Vec<RecallSession>, GaalError> {
-    let mut stmt = conn.prepare(
+// Older databases stay readable without an on-read migration. Only join
+// provenance that belongs to this particular generation of the handoff.
+fn snapshot_sql(conn: &Connection) -> Result<(&'static str, &'static str), GaalError> {
+    let present: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='handoff_coverage')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(if present {
+        ("hc.snapshot", "LEFT JOIN handoff_coverage hc ON hc.session_id=h.session_id AND hc.generated_at=h.generated_at")
+    } else {
+        ("NULL", "")
+    })
+}
+
+fn row_coverage(row: &rusqlite::Row<'_>) -> rusqlite::Result<Coverage> {
+    let event = coverage::latest_event(
+        row.get::<_, Option<String>>("last_event_at")?.as_deref(),
+        row.get::<_, Option<String>>("ended_at")?.as_deref(),
+    );
+    Ok(coverage::evaluate(
+        &row.get::<_, String>("session_id")?,
+        &row.get::<_, String>("engine")?,
+        &row.get::<_, String>("jsonl_path")?,
+        row.get("last_indexed_offset")?,
+        event,
+        row.get::<_, Option<String>>("generated_at")?.as_deref(),
+        row.get::<_, Option<String>>("snapshot")?.as_deref(),
+    ))
+}
+
+#[derive(Default, Serialize)]
+struct Counts {
+    total: usize,
+    current: usize,
+    stale: usize,
+    unknown: usize,
+    absent: usize,
+}
+
+impl Counts {
+    fn count(&mut self, state: Option<State>) {
+        self.total += 1;
+        match state {
+            Some(State::Current) => self.current += 1,
+            Some(State::Stale) => self.stale += 1,
+            Some(State::Unknown) => self.unknown += 1,
+            None => self.absent += 1,
+        }
+    }
+}
+
+/// Factual counts only. The caller decides which sessions need a handoff.
+pub fn coverage_status(conn: &Connection) -> Result<serde_json::Value, GaalError> {
+    let (snapshot, join) = snapshot_sql(conn)?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT h.session_id, h.generated_at, s.engine, s.jsonl_path, s.started_at,
+                s.ended_at, s.last_event_at, s.last_indexed_offset, s.session_type, {snapshot} AS snapshot
+         FROM sessions s LEFT JOIN handoffs h ON s.id=h.session_id {join}"
+    ))?;
+    let mut rows = stmt.query([])?;
+    let mut all = Counts::default();
+    let mut recent_leads = Counts::default();
+    let mut last_generated = None;
+    let mut latest_activity = None;
+    let mut unknown_dates = 0;
+    let cutoff = Utc::now() - chrono::TimeDelta::days(7);
+    while let Some(row) = rows.next()? {
+        let state = if matches!(row.get_ref("session_id")?, rusqlite::types::ValueRef::Null) {
+            None
+        } else {
+            let generated = row
+                .get::<_, Option<String>>("generated_at")?
+                .as_deref()
+                .and_then(coverage::timestamp);
+            if generated.is_none() {
+                unknown_dates += 1;
+            }
+            last_generated = last_generated.max(generated);
+            Some(row_coverage(row)?.coverage)
+        };
+        all.count(state);
+        let activity = coverage::latest_event(
+            row.get::<_, Option<String>>("last_event_at")?.as_deref(),
+            row.get::<_, Option<String>>("ended_at")?.as_deref(),
+        )
+        .or_else(|| coverage::timestamp(row.get_ref("started_at").ok()?.as_str().ok()?));
+        latest_activity = latest_activity.max(activity);
+        if activity.is_some_and(|at| at >= cutoff)
+            && row.get::<_, Option<String>>("session_type")?.as_deref() != Some("subagent")
+        {
+            recent_leads.count(state);
+        }
+    }
+    Ok(serde_json::json!({
+        "last_generated_at": last_generated,
+        "latest_indexed_activity_at": latest_activity,
+        "unknown_generation_timestamps": unknown_dates,
+        "by_scope": {"all": all, "recent_leads_7d": recent_leads},
+    }))
+}
+
+fn load_handoffs(conn: &Connection, id: Option<&str>) -> Result<Vec<RecallSession>, GaalError> {
+    let (snapshot, join) = snapshot_sql(conn)?;
+    let mut stmt = conn.prepare(&format!(
         r#"
         SELECT
             h.session_id,
@@ -231,12 +356,15 @@ fn load_all_handoffs(conn: &Connection) -> Result<Vec<RecallSession>, GaalError>
             h.generated_by,
             h.content_path,
             s.engine,
-            s.started_at
+            s.started_at, s.last_event_at, s.ended_at, s.jsonl_path, s.last_indexed_offset,
+            {snapshot} AS snapshot
         FROM handoffs h
         INNER JOIN sessions s ON s.id = h.session_id
+        {join}
+        WHERE (?1 IS NULL OR h.session_id=?1)
         "#,
-    )?;
-    let mut rows = stmt.query([])?;
+    ))?;
+    let mut rows = stmt.query([id])?;
 
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
@@ -254,8 +382,19 @@ fn load_all_handoffs(conn: &Connection) -> Result<Vec<RecallSession>, GaalError>
 
         let projects = parse_string_vec(projects_raw);
         let keywords = parse_string_vec(keywords_raw);
-        let session_date =
-            parse_session_date(&started_at).unwrap_or_else(|| Utc::now().date_naive());
+        let session_date = parse_session_date(&started_at);
+        let coverage = row_coverage(row)?;
+        // A resumed thread does not make an old handoff recent. Rank by
+        // verified input time, conservatively falling back to session start.
+        let ranked_at = coverage
+            .covered_through
+            .or_else(|| coverage::timestamp(&started_at))
+            .unwrap_or_else(|| {
+                session_date
+                    .unwrap_or_default()
+                    .and_time(chrono::NaiveTime::MIN)
+                    .and_utc()
+            });
         let project_tokens = tokenize_fields(&projects);
         let keyword_tokens = tokenize_fields(&keywords);
         let headline_tokens: HashSet<String> = headline
@@ -269,6 +408,8 @@ fn load_all_handoffs(conn: &Connection) -> Result<Vec<RecallSession>, GaalError>
             .unwrap_or_default();
 
         out.push(RecallSession {
+            snapshot: row.get("snapshot")?,
+            markdown: None,
             handoff: HandoffRecord {
                 session_id: session_id.clone(),
                 headline,
@@ -282,7 +423,8 @@ fn load_all_handoffs(conn: &Connection) -> Result<Vec<RecallSession>, GaalError>
             },
             display_id: crate::db::queries::display_id_for_session(conn, &engine, &session_id)
                 .unwrap_or_else(|_| session_id.chars().take(8).collect()),
-            started_at,
+            ranked_at,
+            coverage,
             session_date,
             project_tokens,
             keyword_tokens,
@@ -316,7 +458,7 @@ fn score_sessions(
             }
         }
         let value = if df > 0.0 {
-            (n_total / df).ln().max(0.0)
+            (n_total / df).ln_1p()
         } else {
             0.0
         };
@@ -347,7 +489,7 @@ fn score_sessions(
             continue;
         }
 
-        let raw_age = (today - session.session_date).num_days();
+        let raw_age = (today - session.ranked_at.date_naive()).num_days();
         let age_days = raw_age.max(1) as f64;
         let window = days_back.max(0) as f64;
         if age_days <= window {
@@ -361,14 +503,20 @@ fn score_sessions(
 
         scored.push(ScoredSession {
             session: session.clone(),
+            match_kind: "query",
             score,
         });
     }
 
     scored.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| b.session.started_at.cmp(&a.session.started_at))
+        b.score.total_cmp(&a.score).then_with(|| {
+            b.session.ranked_at.cmp(&a.session.ranked_at).then_with(|| {
+                a.session
+                    .handoff
+                    .session_id
+                    .cmp(&b.session.handoff.session_id)
+            })
+        })
     });
     scored
 }
@@ -384,10 +532,18 @@ fn fallback_recent_substantive(
         .cloned()
         .map(|session| ScoredSession {
             session,
+            match_kind: "recent_fallback",
             score: 0.0,
         })
         .collect();
-    out.sort_by(|a, b| b.session.started_at.cmp(&a.session.started_at));
+    out.sort_by(|a, b| {
+        b.session.ranked_at.cmp(&a.session.ranked_at).then_with(|| {
+            a.session
+                .handoff
+                .session_id
+                .cmp(&b.session.handoff.session_id)
+        })
+    });
     if out.len() > limit {
         out.truncate(limit);
     }
@@ -416,18 +572,7 @@ fn render_summary(results: &[ScoredSession], human: bool) -> Result<(), GaalErro
 
 fn render_brief(results: &[ScoredSession], human: bool) -> Result<(), GaalError> {
     if human {
-        for (idx, row) in results.iter().enumerate() {
-            if idx > 0 {
-                println!();
-            }
-            let summary = to_summary(row);
-            print_human_session_header(&summary);
-            println!(
-                "Substance: {} | Duration: {}m | Score: {:.1}",
-                summary.substance, summary.duration_minutes, summary.score
-            );
-        }
-        Ok(())
+        render_summary(results, true)
     } else {
         let briefs: Vec<String> = results.iter().map(to_brief_block).collect();
         print_json(&briefs)?;
@@ -435,12 +580,12 @@ fn render_brief(results: &[ScoredSession], human: bool) -> Result<(), GaalError>
     }
 }
 
-fn render_handoff(results: &[ScoredSession], human: bool) -> Result<(), GaalError> {
+fn render_handoff(results: &mut [ScoredSession], human: bool) -> Result<(), GaalError> {
     let payload: Vec<HandoffOutput> = results
-        .iter()
+        .iter_mut()
         .map(|row| HandoffOutput {
             summary: to_summary(row),
-            handoff: read_handoff_markdown(row.session.handoff.content_path.as_deref()),
+            handoff: row.session.markdown.take(),
         })
         .collect();
 
@@ -468,14 +613,18 @@ fn render_handoff(results: &[ScoredSession], human: bool) -> Result<(), GaalErro
     }
 }
 
-fn render_full(conn: &Connection, results: &[ScoredSession], human: bool) -> Result<(), GaalError> {
+fn render_full(
+    conn: &Connection,
+    results: &mut [ScoredSession],
+    human: bool,
+) -> Result<(), GaalError> {
     let mut out = Vec::with_capacity(results.len());
     for row in results {
         let facts = get_facts(conn, &row.session.handoff.session_id, None)?;
         let (files, errors) = extract_files_and_errors(&facts);
         out.push(FullOutput {
             summary: to_summary(row),
-            handoff: read_handoff_markdown(row.session.handoff.content_path.as_deref()),
+            handoff: row.session.markdown.take(),
             files,
             errors,
         });
@@ -532,13 +681,18 @@ fn print_human_session_header(summary: &RecallSummary) {
     );
     println!("Projects: {}", comma_list(&summary.projects));
     println!("Keywords: {}", comma_list(&summary.keywords));
+    println!("{}", coverage_note(summary));
 }
 
 fn to_summary(row: &ScoredSession) -> RecallSummary {
     RecallSummary {
         session_id: row.session.handoff.session_id.clone(),
         short_id: row.session.display_id.clone(),
-        date: row.session.session_date.to_string(),
+        date: row
+            .session
+            .session_date
+            .map(|d| d.to_string())
+            .unwrap_or_else(|| "unknown".into()),
         headline: row.session.handoff.headline.clone(),
         handoff_path: row.session.handoff.content_path.clone(),
         projects: row.session.handoff.projects.clone(),
@@ -546,7 +700,50 @@ fn to_summary(row: &ScoredSession) -> RecallSummary {
         substance: row.session.handoff.substance,
         duration_minutes: row.session.handoff.duration_minutes,
         score: row.score,
+        match_kind: row.match_kind,
+        generated_at: row.session.handoff.generated_at.clone(),
+        coverage: row.session.coverage.clone(),
+        source_hint: if row.match_kind == "recent_fallback" {
+            Some("Try gaal search with the same topic or gaal activity --since 7d -H".into())
+        } else if row.session.coverage.coverage != State::Current {
+            Some(format!(
+                "Check gaal transcript {} -H or gaal activity --since 7d -H",
+                row.session.display_id
+            ))
+        } else {
+            None
+        },
     }
+}
+
+fn coverage_note(summary: &RecallSummary) -> String {
+    let mut text = format!(
+        "match: {} | coverage: {} ({})",
+        summary.match_kind,
+        summary.coverage.coverage.as_str(),
+        summary.coverage.coverage_reason
+    );
+    if let Some(through) = summary.coverage.covered_through {
+        text.push_str(&format!(" | through {}", through.to_rfc3339()));
+    } else if let Some(at) = summary
+        .generated_at
+        .as_deref()
+        .and_then(coverage::timestamp)
+    {
+        text.push_str(&format!(" | generated {}", at.to_rfc3339()));
+    }
+    if summary.match_kind == "recent_fallback" {
+        text.push_str("\nWarning: no query match. Showing a recent handoff.");
+    }
+    if summary.coverage.coverage_reason == "artifact_unavailable_or_mismatched" {
+        text.push_str("\nWarning: the Markdown is missing or differs from its saved snapshot. Content withheld.");
+    } else if summary.coverage.coverage != State::Current {
+        text.push_str("\nWarning: this summary may omit later activity.");
+    }
+    if let Some(hint) = &summary.source_hint {
+        text.push_str(&format!("\n{hint}"));
+    }
+    text
 }
 
 fn to_brief_block(row: &ScoredSession) -> String {
@@ -555,7 +752,7 @@ fn to_brief_block(row: &ScoredSession) -> String {
     let projects = comma_list(&summary.projects);
     let keywords = comma_list(&summary.keywords);
     format!(
-        "session: {}\ndate: {}\nheadline: {}\nprojects: {}\nkeywords: {}\nsubstance: {} duration_minutes: {} score: {:.3}",
+        "session: {}\ndate: {}\nheadline: {}\nprojects: {}\nkeywords: {}\nsubstance: {} duration_minutes: {} score: {:.3}\n{}",
         summary.session_id,
         summary.date,
         headline,
@@ -563,7 +760,8 @@ fn to_brief_block(row: &ScoredSession) -> String {
         keywords,
         summary.substance,
         summary.duration_minutes,
-        summary.score
+        summary.score,
+        coverage_note(&summary)
     )
 }
 
@@ -604,7 +802,7 @@ fn extract_files_and_errors(facts: &[Fact]) -> (FileSets, Vec<ErrorOutput>) {
     (FileSets { read, written }, errors)
 }
 
-fn tokenize_query(query: Option<&str>, _known_projects: &HashSet<String>) -> Vec<String> {
+fn tokenize_query(query: Option<&str>) -> Vec<String> {
     let Some(query_text) = query else {
         return Vec::new();
     };
@@ -633,19 +831,11 @@ fn tokenize_fields(items: &[String]) -> HashSet<String> {
 }
 
 fn split_tokens(text: &str) -> Vec<String> {
-    text.to_ascii_lowercase()
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
+    text.to_lowercase()
+        .split(|ch: char| !ch.is_alphanumeric())
         .filter(|part| !part.is_empty())
         .map(str::to_string)
         .collect()
-}
-
-fn collect_known_project_tokens(sessions: &[RecallSession]) -> HashSet<String> {
-    let mut known = HashSet::new();
-    for session in sessions {
-        known.extend(session.project_tokens.iter().cloned());
-    }
-    known
 }
 
 fn parse_string_vec(raw: Option<String>) -> Vec<String> {
@@ -680,10 +870,26 @@ fn parse_session_date(timestamp: &str) -> Option<NaiveDate> {
         .and_then(|prefix| NaiveDate::parse_from_str(prefix, "%Y-%m-%d").ok())
 }
 
-fn read_handoff_markdown(path: Option<&str>) -> Option<String> {
-    let raw = path?;
-    let expanded = expand_home(raw);
-    fs::read_to_string(expanded).ok()
+fn read_handoff_markdown(handoff: &HandoffRecord) -> Option<String> {
+    let path = expand_home(handoff.content_path.as_deref()?);
+    let text = fs::read_to_string(path).ok()?;
+    // The database and file system cannot share one atomic commit. Never
+    // pair an older summary with a newer generation after an interrupted write.
+    if let Some(frontmatter) = text
+        .strip_prefix("---\n")
+        .and_then(|body| body.split_once("\n---\n"))
+    {
+        if let Some(stamp) = frontmatter
+            .0
+            .lines()
+            .find_map(|line| line.strip_prefix("generated_at: "))
+        {
+            if Some(stamp) != handoff.generated_at.as_deref() {
+                return None;
+            }
+        }
+    }
+    Some(text)
 }
 
 fn expand_home(path: &str) -> PathBuf {
@@ -711,6 +917,7 @@ fn print_recall_help() {
     eprintln!();
     eprintln!("Flags:");
     eprintln!("  --id <reference>   Direct handoff lookup by session reference (bypasses search)");
+    eprintln!("  --strict           Return exit 1 instead of recent fallback on a query miss");
     eprintln!("  --days-back <n>    Recency window in days (default: 14)");
     eprintln!("  --limit <n>        Max number of sessions to return (default: 3)");
     eprintln!("  --format <fmt>     Output format: summary, brief, handoff, full (default: brief)");

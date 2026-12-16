@@ -1190,7 +1190,7 @@ fn jsonl_matching_pid_start(
             .ok()
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        candidates.sort_by_key(|a| a.0);
         let best = candidates.iter().rev().find(|(mtime, _)| {
             let file_unix = mtime
                 .duration_since(std::time::SystemTime::UNIX_EPOCH)
@@ -1499,8 +1499,7 @@ fn truncate_summary(text: &str, max_chars: usize) -> String {
 fn discover_api_active_codex_sessions(
     already_discovered: &HashSet<PathBuf>,
 ) -> Option<Vec<ActiveSession>> {
-    let home = dirs::home_dir()?;
-    let sessions_root = home.join(".codex").join("sessions");
+    let sessions_root = super::codex::codex_home()?.join("sessions");
     if !sessions_root.exists() {
         return None;
     }

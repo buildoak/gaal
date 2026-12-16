@@ -36,7 +36,7 @@ impl Default for LlmConfig {
     fn default() -> Self {
         Self {
             default_engine: "codex".to_string(),
-            default_model: "gpt-5.4-mini".to_string(),
+            default_model: "gpt-6-luna".to_string(),
             timeout_secs: 120,
         }
     }
@@ -93,11 +93,26 @@ impl Default for AgentMuxConfig {
 
 /// Loads config from `~/.gaal/config.toml`, falling back to defaults when absent.
 pub fn load_config() -> GaalConfig {
+    try_load_config().unwrap_or_default()
+}
+
+/// Generating a handoff must never silently override a broken provider or model pin.
+/// Keep diagnostics free of config contents.
+pub fn try_load_config() -> Result<GaalConfig, crate::error::GaalError> {
+    use crate::error::GaalError;
     let path = gaal_home().join("config.toml");
-    match fs::read_to_string(path) {
-        Ok(raw) => toml::from_str::<GaalConfig>(&raw).unwrap_or_default(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => GaalConfig::default(),
-        Err(_) => GaalConfig::default(),
+    match fs::read_to_string(&path) {
+        Ok(raw) => toml::from_str::<GaalConfig>(&raw).map_err(|_| {
+            GaalError::Config(format!(
+                "Invalid TOML or setting type in {}",
+                path.display()
+            ))
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(GaalConfig::default()),
+        Err(err) => Err(GaalError::Config(format!(
+            "Cannot read {} ({err})",
+            path.display()
+        ))),
     }
 }
 
@@ -125,7 +140,7 @@ mod tests {
     fn default_handoff_model_matches_current_agent_mux_codex_roster() {
         let config = LlmConfig::default();
         assert_eq!(config.default_engine, "codex");
-        assert_eq!(config.default_model, "gpt-5.4-mini");
+        assert_eq!(config.default_model, "gpt-6-luna");
     }
 
     #[test]

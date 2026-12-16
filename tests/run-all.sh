@@ -39,6 +39,7 @@ capture_gaal() {
 
   echo "+ gaal $*"
   if ! HOME="$TMP_ROOT/home" \
+    CODEX_HOME="$TMP_ROOT/home/.codex" \
     GAAL_HOME="$TMP_ROOT/gaal-home" \
     HERMES_HOME="$TMP_ROOT/hermes-home" \
     HERMES_STATE_DB="$TMP_ROOT/hermes-home/state.db" \
@@ -67,6 +68,7 @@ expect_gaal_failure() {
   echo "+ gaal $*  # expected failure $expected_rc"
   set +e
   HOME="$TMP_ROOT/home" \
+    CODEX_HOME="$TMP_ROOT/home/.codex" \
     GAAL_HOME="$TMP_ROOT/gaal-home" \
     HERMES_HOME="$TMP_ROOT/hermes-home" \
     HERMES_STATE_DB="$TMP_ROOT/hermes-home/state.db" \
@@ -170,7 +172,20 @@ assert_contains "$CAPTURED_OUT" "Index all supported local agent trace artifacts
 assert_contains "$CAPTURED_OUT" "Restrict the default all-engine backfill"
 assert_contains "$CAPTURED_OUT" "grok"
 
+assert_contains "$CAPTURED_OUT" "--dry-run"
+
+capture_gaal handoff-help create-handoff --help
+assert_contains "$CAPTURED_OUT" "GAAL_HANDOFF_WINDOW_START"
+assert_contains "$CAPTURED_OUT" "GAAL_HANDOFF_WINDOW_END"
+
+capture_gaal strict-recall-help recall --help
+assert_contains "$CAPTURED_OUT" "--strict"
+
+capture_gaal find-salt-help find-salt --help
+assert_contains "$CAPTURED_OUT" "--include-compressed"
+
 capture_gaal inspect-help inspect --help
+assert_contains "$CAPTURED_OUT" "--turns"
 assert_contains "$CAPTURED_OUT" "Session reference"
 assert_contains "$CAPTURED_OUT" "Source-artifact diagnostics and path"
 
@@ -185,6 +200,17 @@ assert_contains "$CAPTURED_ERR" "session reference"
 capture_gaal ls-help ls --help
 assert_contains "$CAPTURED_OUT" "Fleet view across sessions"
 assert_contains "$CAPTURED_OUT" "--aggregate"
+
+assert_contains "$CAPTURED_OUT" "--turn-model"
+assert_contains "$CAPTURED_OUT" "--effort"
+
+capture_gaal repair-preview index backfill --engine codex --force --dry-run
+assert_json_expr "empty Codex repair does not publish" "$CAPTURED_OUT" \
+  'data["dry_run"] and data["discovered"] == data["would_index"] == data["indexed"] == data["errors"] == 0'
+if [ -e "$TMP_ROOT/gaal-home/index.db" ]; then
+  echo "Dry-run created index.db" >&2
+  exit 1
+fi
 
 capture_gaal status-before index status
 assert_json_expr "empty status before backfill" "$CAPTURED_OUT" \

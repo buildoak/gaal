@@ -1,5 +1,4 @@
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -86,13 +85,8 @@ fn hermes_parent_order(session: &DiscoveredSession) -> u8 {
 
 /// Read up to `n` lines from the start of a file.
 pub(crate) fn read_head_lines(path: &Path, n: usize) -> Vec<String> {
-    let Ok(file) = File::open(path) else {
+    let Ok(reader) = crate::source::open_jsonl(path) else {
         return Vec::new();
     };
-    let reader = BufReader::new(file);
-    reader
-        .lines()
-        .take(n)
-        .filter_map(|line| line.ok())
-        .collect()
+    reader.lines().take(n).map_while(|line| line.ok()).collect()
 }

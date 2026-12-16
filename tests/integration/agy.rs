@@ -484,7 +484,7 @@ fn agy_create_handoff_dry_run_uses_current_default_provider_model_and_effort() {
         .expect("single dry-run row");
     assert_eq!(row["provider"], "agent-mux");
     assert_eq!(row["provider_supported"], true);
-    assert_eq!(row["model"], "gpt-5.4-mini");
+    assert_eq!(row["model"], "gpt-6-luna");
     assert_eq!(row["effort"], "xhigh");
     assert_eq!(row["engine"], "agy");
     assert_eq!(row["side_effects"]["spawn_provider_worker"], false);

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{named_params, Connection, ErrorCode, OptionalExtension, Row};
@@ -46,6 +46,9 @@ pub struct SessionRow {
 #[derive(Debug, Clone, Default)]
 pub struct ListFilter {
     pub engine: Option<String>,
+    pub turn_model: Option<String>,
+    pub effort: Option<String>,
+    pub hide_noise: bool,
     pub session_type: Option<String>,
     pub since: Option<String>,
     pub before: Option<String>,
@@ -125,6 +128,8 @@ pub struct WhoResult {
     pub fact_type: String,
     pub subject: Option<String>,
     pub detail: Option<String>,
+    pub exit_code: Option<i64>,
+    pub success: Option<bool>,
     pub session_headline: Option<String>,
     pub session_type: String,
     pub parent_id: Option<String>,
@@ -769,6 +774,39 @@ pub fn display_id_for_session(
     Ok(crate::util::session_artifact_id(engine, session_id))
 }
 
+pub(crate) fn codex_source_key(id: &str) -> String {
+    format!("codex:source:{id}")
+}
+
+/// Resolve the original native identity without consulting a mutable file.
+/// Imports can lack a UUID in their filename. Read only the identity field
+/// from the stored source state so changes in replay format do not matter.
+pub(crate) fn codex_thread_id(
+    conn: &Connection,
+    id: &str,
+    indexed_path: &std::path::Path,
+) -> Result<Option<String>, GaalError> {
+    if let Some(uuid) = crate::discovery::codex::rollout_uuid(indexed_path) {
+        return Ok(Some(uuid.to_owned()));
+    }
+    if id.len() == 36 {
+        return Ok(Some(id.to_owned()));
+    }
+    if !table_exists(conn, "meta")? {
+        return Ok(None);
+    }
+    let Some(raw) = get_meta(conn, &codex_source_key(id))? else {
+        return Ok(None);
+    };
+    #[derive(serde::Deserialize)]
+    struct Identity {
+        imported_thread: Option<String>,
+    }
+    let identity: Identity = serde_json::from_str(&raw)
+        .map_err(|_| GaalError::ParseError(format!("Invalid Codex source state for {id}")))?;
+    Ok(identity.imported_thread)
+}
+
 pub fn resolve_session_ids(
     conn: &Connection,
     reference: &str,
@@ -780,6 +818,34 @@ pub fn resolve_session_ids(
     let has_exact = !exact_ids.is_empty();
     for id in exact_ids {
         push_unique(&mut ids, id);
+    }
+
+    // Preserve exact DB IDs and aliases. For a full native Codex UUID, verify
+    // the entire identifier against the rollout rather than trusting its suffix.
+    if !has_exact
+        && engine.is_none_or(|name| name == "codex")
+        && reference.len() == 36
+        && reference.is_ascii()
+    {
+        let suffix = reference[28..].to_ascii_lowercase();
+        let mut stmt = conn.prepare(
+            "SELECT id,jsonl_path FROM sessions
+            WHERE engine='codex' AND (id=?1 OR length(id)>8)",
+        )?;
+        let candidates = stmt.query_map([suffix], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for candidate in candidates {
+            let (id, path) = candidate?;
+            if codex_thread_id(conn, &id, std::path::Path::new(&path))?
+                .is_some_and(|uuid| uuid.eq_ignore_ascii_case(reference))
+            {
+                push_unique(&mut ids, id);
+            }
+        }
+        if !ids.is_empty() {
+            return Ok(ids);
+        }
     }
 
     let alias_reference = reference.to_ascii_lowercase();
@@ -866,64 +932,161 @@ pub fn hermes_alias_registry_needs_migration(conn: &Connection) -> Result<bool, 
     .map_err(db_err)
 }
 
-/// Insert one fact and return the inserted row id.
-pub fn insert_fact(conn: &Connection, fact: &Fact) -> Result<i64, GaalError> {
-    let payload = fact_payload(fact)?;
-    conn.execute(
-        r#"
-        INSERT INTO facts (
-            session_id, ts, turn_number, fact_type, subject, detail, exit_code, success
-        )
-        VALUES (
-            :session_id, :ts, :turn_number, :fact_type, :subject, :detail, :exit_code, :success
-        )
-        "#,
-        named_params! {
-            ":session_id": &payload.session_id,
-            ":ts": &payload.ts,
-            ":turn_number": &payload.turn_number,
-            ":fact_type": &payload.fact_type,
-            ":subject": &payload.subject,
-            ":detail": &payload.detail,
-            ":exit_code": &payload.exit_code,
-            ":success": &payload.success,
-        },
-    )
-    .map_err(db_err)?;
-    Ok(conn.last_insert_rowid())
-}
-
-/// Insert facts using the provided connection (which may already be inside a transaction).
-/// Callers are responsible for transaction management.
-pub fn insert_facts_batch(conn: &Connection, facts: &[Fact]) -> Result<(), GaalError> {
-    let mut stmt = conn
-        .prepare(
-            r#"
-            INSERT INTO facts (
-                session_id, ts, turn_number, fact_type, subject, detail, exit_code, success
-            )
-            VALUES (
-                :session_id, :ts, :turn_number, :fact_type, :subject, :detail, :exit_code, :success
-            )
-            "#,
-        )
-        .map_err(db_err)?;
-
-    for fact in facts {
-        let payload = fact_payload(fact)?;
-        stmt.execute(named_params! {
-            ":session_id": &payload.session_id,
-            ":ts": &payload.ts,
-            ":turn_number": &payload.turn_number,
-            ":fact_type": &payload.fact_type,
-            ":subject": &payload.subject,
-            ":detail": &payload.detail,
-            ":exit_code": &payload.exit_code,
-            ":success": &payload.success,
-        })
-        .map_err(db_err)?;
+/// Persist Codex turn evidence in the same transaction as session facts.
+/// An append can supply the missing model of a previously announced turn.
+pub fn store_codex_turns(
+    conn: &Connection,
+    session_id: &str,
+    turns: &[crate::parser::types::CodexTurn],
+    replace: bool,
+) -> Result<(), GaalError> {
+    let tx = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
+    if replace {
+        conn.execute(
+            "DELETE FROM codex_turns WHERE session_id = ?1",
+            [session_id],
+        )?;
+    }
+    if !turns.is_empty() {
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO codex_turns(session_id,turn_id,ts,model,effort)
+             VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(session_id,turn_id) DO UPDATE SET
+                ts=COALESCE(codex_turns.ts, excluded.ts),
+                model=COALESCE(excluded.model, codex_turns.model),
+                effort=COALESCE(excluded.effort, codex_turns.effort)",
+        )?;
+        for turn in turns {
+            stmt.execute(rusqlite::params![
+                session_id,
+                turn.turn_id,
+                turn.ts,
+                turn.model,
+                turn.effort
+            ])?;
+        }
+    }
+    if let Some(tx) = tx {
+        tx.commit()?;
     }
     Ok(())
+}
+
+/// A native turn plus the number of uniquely attributed modern executions.
+#[derive(Debug, Serialize)]
+pub struct TurnEvidence {
+    #[serde(flatten)]
+    pub turn: crate::parser::types::CodexTurn,
+    pub commands: u64,
+    pub failed_commands: u64,
+}
+
+/// None distinguishes pre-migration databases from a session with no turns.
+pub fn codex_turns(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<Vec<TurnEvidence>>, GaalError> {
+    if !table_exists(conn, "codex_turns")? || !table_exists(conn, "command_executions")? {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare_cached(
+        "WITH counts AS (
+           SELECT e.turn_id, COUNT(*) AS commands,
+                  SUM(CASE WHEN f.success=0 OR f.exit_code <> 0 THEN 1 ELSE 0 END) AS failed
+           FROM command_executions e JOIN facts f ON e.fact_id=f.id
+           WHERE e.session_id=?1 GROUP BY e.turn_id
+         )
+         SELECT t.turn_id,t.ts,t.model,t.effort,COALESCE(c.commands,0),COALESCE(c.failed,0)
+         FROM codex_turns t LEFT JOIN counts c ON c.turn_id=t.turn_id
+         WHERE t.session_id=?1 ORDER BY t.rowid",
+    )?;
+    let rows = stmt
+        .query_map([session_id], |row| {
+            Ok(TurnEvidence {
+                turn: crate::parser::types::CodexTurn {
+                    turn_id: row.get(0)?,
+                    ts: row.get(1)?,
+                    model: row.get(2)?,
+                    effort: row.get(3)?,
+                },
+                commands: row.get(4)?,
+                failed_commands: row.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(rows))
+}
+
+/// Insert one fact, or return the existing id for a replayed native execution.
+pub fn insert_fact(conn: &Connection, fact: &Fact) -> Result<i64, GaalError> {
+    write_facts(conn, std::slice::from_ref(fact))
+}
+
+/// Insert a batch atomically. Indexing normally owns a transaction already.
+pub fn insert_facts_batch(conn: &Connection, facts: &[Fact]) -> Result<(), GaalError> {
+    write_facts(conn, facts).map(|_| ())
+}
+
+fn write_facts(conn: &Connection, facts: &[Fact]) -> Result<i64, GaalError> {
+    let mut last_id = 0;
+    if facts.is_empty() {
+        return Ok(last_id);
+    }
+    let tx = if conn.is_autocommit() {
+        Some(conn.unchecked_transaction()?)
+    } else {
+        None
+    };
+    let mut insert = conn.prepare_cached(
+        "INSERT INTO facts (session_id,ts,turn_number,fact_type,subject,detail,exit_code,success)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+    )?;
+    for fact in facts {
+        if let Some(exec) = &fact.execution {
+            // Distinct script invocations often have identical text and timestamps.
+            // Only a repeated native id in this session identifies the same event.
+            if let Some(id) = conn
+                .prepare_cached(
+                    "SELECT fact_id FROM command_executions
+                 WHERE session_id=?1 AND thread_id=?2 AND execution_id=?3",
+                )?
+                .query_row([&fact.session_id, &exec.thread_id, &exec.id], |row| {
+                    row.get(0)
+                })
+                .optional()?
+            {
+                last_id = id;
+                continue;
+            }
+        }
+        last_id = insert.insert(rusqlite::params![
+            fact.session_id,
+            fact.ts,
+            fact.turn_number,
+            fact.fact_type.as_str(),
+            fact.subject,
+            fact.detail,
+            fact.exit_code,
+            fact.success,
+        ])?;
+        if let Some(exec) = &fact.execution {
+            conn.prepare_cached(
+                "INSERT INTO command_executions
+                  (fact_id,session_id,thread_id,execution_id,turn_id,model,effort,cwd,status,duration_ms)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            )?.execute(rusqlite::params![
+                last_id, fact.session_id, exec.thread_id, exec.id, exec.turn_id, exec.model,
+                exec.effort, exec.cwd, exec.status, exec.duration_ms,
+            ])?;
+        }
+    }
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
+    Ok(last_id)
 }
 
 /// Insert or update a handoff row by session id.
@@ -1057,6 +1220,20 @@ pub fn resolve_by_prefix(
     Ok(out)
 }
 
+// Build a predicate shared by list, count, and aggregate. A database from a
+// previous release remains readable without auto-migration or spurious misses.
+fn turn_condition(conn: &Connection, filter: &ListFilter) -> Result<&'static str, GaalError> {
+    if filter.turn_model.is_none() && filter.effort.is_none() {
+        return Ok("(:turn_model IS NULL AND :effort IS NULL)");
+    }
+    if !table_exists(conn, "codex_turns")? {
+        return Err(GaalError::ParseError("No Codex turn index. Preview repair with gaal index backfill --engine codex --force --dry-run".into()));
+    }
+    Ok("s.id IN (SELECT session_id FROM codex_turns
+         WHERE (:turn_model IS NULL OR model=:turn_model)
+           AND (:effort IS NULL OR effort=:effort))")
+}
+
 /// List sessions with DB-level filtering.
 pub fn list_sessions(conn: &Connection, filter: &ListFilter) -> Result<Vec<SessionRow>, GaalError> {
     let cwd_like = filter.cwd.as_ref().map(|value| format!("%{value}%"));
@@ -1075,6 +1252,7 @@ pub fn list_sessions(conn: &Connection, filter: &ListFilter) -> Result<Vec<Sessi
         _ => "s.started_at DESC",
     };
 
+    let turns = turn_condition(conn, filter)?;
     let sql = format!(
         r#"
         SELECT
@@ -1097,7 +1275,13 @@ pub fn list_sessions(conn: &Connection, filter: &ListFilter) -> Result<Vec<Sessi
           )
           AND (:include_subagents = 1 OR s.session_type != 'subagent')
           AND (:subagent_type IS NULL OR s.subagent_type = :subagent_type)
-        ORDER BY {order_by}
+          AND {turns}
+          AND (:hide_noise=0 OR s.total_tools>0
+               OR julianday(COALESCE(s.ended_at,'now')) >= julianday(s.started_at,'+30 seconds')
+               OR (s.engine='codex' AND EXISTS (
+                   SELECT 1 FROM facts f WHERE f.session_id=s.id AND f.fact_type='command'
+               )))
+        ORDER BY {order_by}, s.id ASC
         LIMIT :limit
         "#
     );
@@ -1113,6 +1297,9 @@ pub fn list_sessions(conn: &Connection, filter: &ListFilter) -> Result<Vec<Sessi
             ":tag": filter.tag.as_deref(),
             ":include_subagents": filter.include_subagents as i64,
             ":subagent_type": filter.subagent_type.as_deref(),
+            ":turn_model":filter.turn_model.as_deref(),
+            ":effort":filter.effort.as_deref(),
+            ":hide_noise":filter.hide_noise,
             ":limit": limit,
         })
         .map_err(db_err)?;
@@ -1180,7 +1367,9 @@ pub fn list_sessions_overlapping_window(
 pub fn count_sessions(conn: &Connection, filter: &ListFilter) -> Result<i64, GaalError> {
     let cwd_like = filter.cwd.as_ref().map(|value| format!("%{value}%"));
 
-    let sql = r#"
+    let turns = turn_condition(conn, filter)?;
+    let sql = format!(
+        r#"
         SELECT COUNT(*)
         FROM sessions s
         WHERE (:engine IS NULL OR s.engine = :engine)
@@ -1196,11 +1385,18 @@ pub fn count_sessions(conn: &Connection, filter: &ListFilter) -> Result<i64, Gaa
           )
           AND (:include_subagents = 1 OR s.session_type != 'subagent')
           AND (:subagent_type IS NULL OR s.subagent_type = :subagent_type)
-    "#;
+          AND {turns}
+          AND (:hide_noise=0 OR s.total_tools>0
+               OR julianday(COALESCE(s.ended_at,'now')) >= julianday(s.started_at,'+30 seconds')
+               OR (s.engine='codex' AND EXISTS (
+                   SELECT 1 FROM facts f WHERE f.session_id=s.id AND f.fact_type='command'
+               )))
+    "#
+    );
 
     let count: i64 = conn
         .query_row(
-            sql,
+            &sql,
             named_params! {
                 ":engine": filter.engine.as_deref(),
                 ":session_type": filter.session_type.as_deref(),
@@ -1210,6 +1406,9 @@ pub fn count_sessions(conn: &Connection, filter: &ListFilter) -> Result<i64, Gaa
                 ":tag": filter.tag.as_deref(),
                 ":include_subagents": filter.include_subagents as i64,
                 ":subagent_type": filter.subagent_type.as_deref(),
+            ":turn_model":filter.turn_model.as_deref(),
+            ":effort":filter.effort.as_deref(),
+            ":hide_noise":filter.hide_noise,
             },
             |row| row.get(0),
         )
@@ -1226,72 +1425,55 @@ pub fn get_facts(
 ) -> Result<Vec<Fact>, GaalError> {
     let fact_type = fact_type_filter.as_ref().map(FactType::as_str);
 
-    let mut stmt = conn
-        .prepare(
-            r#"
-            SELECT
-                id, session_id, ts, turn_number, fact_type, subject, detail, exit_code, success
-            FROM facts
-            WHERE session_id = :session_id
-              AND (:fact_type IS NULL OR fact_type = :fact_type)
-            ORDER BY ts ASC, id ASC
-            "#,
-        )
-        .map_err(db_err)?;
-
-    let mut rows = stmt
-        .query(named_params! {
-            ":session_id": session_id,
-            ":fact_type": fact_type,
-        })
-        .map_err(db_err)?;
-
+    // Read old indexes without forcing a schema migration for a query.
+    let with_execution = table_exists(conn, "command_executions")?;
+    let execution = if with_execution {
+        ", e.thread_id, e.execution_id, e.turn_id, e.model, e.effort, e.cwd, e.status, e.duration_ms"
+    } else {
+        ""
+    };
+    let join = if with_execution {
+        "LEFT JOIN command_executions e ON e.fact_id=f.id"
+    } else {
+        ""
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT f.id, f.session_id, f.ts, f.turn_number, f.fact_type, f.subject, f.detail,
+                f.exit_code, f.success {execution}
+         FROM facts f {join}
+         WHERE f.session_id=?1 AND (?2 IS NULL OR f.fact_type=?2)
+         ORDER BY f.ts ASC, f.id ASC"
+    ))?;
+    let mut rows = stmt.query(rusqlite::params![session_id, fact_type])?;
     let mut out = Vec::new();
-    while let Some(row) = rows.next().map_err(db_err)? {
-        let id: i64 = row.get("id").map_err(db_err)?;
-        let session_id_val: String = row.get("session_id").map_err(db_err)?;
-        let ts: String = row.get("ts").map_err(db_err)?;
-        let turn_number: Option<i64> = row.get("turn_number").map_err(db_err)?;
-        let fact_type_val: String = row.get("fact_type").map_err(db_err)?;
-        let subject: Option<String> = row.get("subject").map_err(db_err)?;
-        let detail: Option<String> = row.get("detail").map_err(db_err)?;
-        let exit_code: Option<i64> = row.get("exit_code").map_err(db_err)?;
-        let success: Option<i64> = row.get("success").map_err(db_err)?;
-
-        let mut base = JsonMap::new();
-        base.insert("id".to_string(), Value::Number(Number::from(id)));
-        base.insert("session_id".to_string(), Value::String(session_id_val));
-        base.insert("ts".to_string(), Value::String(ts));
-        insert_opt_i64(&mut base, "turn_number", turn_number);
-        base.insert("fact_type".to_string(), Value::String(fact_type_val));
-        insert_opt_string(&mut base, "subject", subject);
-        insert_opt_string(&mut base, "detail", detail);
-        insert_opt_i64(&mut base, "exit_code", exit_code);
-        insert_opt_i64(&mut base, "success", success);
-
-        let primary = Value::Object(base.clone());
-        match serde_json::from_value::<Fact>(primary) {
-            Ok(fact) => out.push(fact),
-            Err(primary_err) => {
-                if let Some(success_value) = success {
-                    let mut fallback = base;
-                    fallback.insert("success".to_string(), Value::Bool(success_value != 0));
-                    let fallback_value = Value::Object(fallback);
-                    match serde_json::from_value::<Fact>(fallback_value) {
-                        Ok(fact) => out.push(fact),
-                        Err(fallback_err) => {
-                            return Err(GaalError::Internal(format!(
-                                "failed to deserialize fact row: {primary_err}; fallback: {fallback_err}"
-                            )));
-                        }
-                    }
-                } else {
-                    return Err(GaalError::Internal(format!(
-                        "failed to deserialize fact row: {primary_err}"
-                    )));
-                }
-            }
-        }
+    while let Some(row) = rows.next()? {
+        let execution =
+            if with_execution && row.get_ref("execution_id")? != rusqlite::types::ValueRef::Null {
+                Some(crate::model::fact::ExecutionMeta {
+                    thread_id: row.get("thread_id")?,
+                    id: row.get("execution_id")?,
+                    turn_id: row.get("turn_id")?,
+                    model: row.get("model")?,
+                    effort: row.get("effort")?,
+                    cwd: row.get("cwd")?,
+                    status: row.get("status")?,
+                    duration_ms: row.get("duration_ms")?,
+                })
+            } else {
+                None
+            };
+        out.push(Fact {
+            id: row.get("id")?,
+            session_id: row.get("session_id")?,
+            ts: row.get("ts")?,
+            turn_number: row.get("turn_number")?,
+            fact_type: row.get::<_, String>("fact_type")?.parse()?,
+            subject: row.get("subject")?,
+            detail: row.get("detail")?,
+            exit_code: row.get("exit_code")?,
+            success: row.get("success")?,
+            execution,
+        });
     }
 
     Ok(out)
@@ -1384,12 +1566,71 @@ pub fn get_tags(conn: &Connection, session_id: &str) -> Result<Vec<String>, Gaal
 
 /// Run an inverted "who did what" query over facts joined with sessions/handoffs.
 pub fn query_who(conn: &Connection, filter: &WhoFilter) -> Result<Vec<WhoResult>, GaalError> {
+    query_who_matching(conn, filter, |_| true).map(|(rows, _)| rows)
+}
+
+/// Only these borrowed fields are needed for verb matching. A large command
+/// history should not copy every script, headline and session ID into Rust.
+pub(crate) struct WhoCandidate<'a> {
+    pub fact_type: &'a str,
+    pub subject: Option<&'a str>,
+    pub detail: Option<&'a str>,
+}
+
+/// Stream all candidates through the verb predicate. SQLite timestamps retain
+/// their original offsets, so lexical ordering or bounds would skip valid
+/// matches. Keep a small UTC-ordered set while counting the entire result.
+pub(crate) fn query_who_matching(
+    conn: &Connection,
+    filter: &WhoFilter,
+    accepts: impl Fn(WhoCandidate<'_>) -> bool,
+) -> Result<(Vec<WhoResult>, usize), GaalError> {
+    use chrono::{DateTime, NaiveDate, Utc};
+
+    fn bound(raw: &str, upper: bool) -> Result<DateTime<Utc>, GaalError> {
+        if let Ok(ts) = DateTime::parse_from_rfc3339(raw) {
+            return Ok(ts.with_timezone(&Utc));
+        }
+        NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+            .ok()
+            .and_then(|d| {
+                if upper {
+                    d.and_hms_nano_opt(23, 59, 59, 999_999_999)
+                } else {
+                    d.and_hms_opt(0, 0, 0)
+                }
+            })
+            .map(|dt| dt.and_utc())
+            .ok_or_else(|| GaalError::ParseError(format!("invalid time value: {raw}")))
+    }
+
+    let since = filter
+        .since
+        .as_deref()
+        .map(|v| bound(v, false))
+        .transpose()?;
+    let before = filter
+        .before
+        .as_deref()
+        .map(|v| bound(v, true))
+        .transpose()?;
+    // A day of slack on either side admits every RFC3339 UTC offset while
+    // allowing idx_facts_type_ts to skip old history. Check exact instants below.
+    let earliest = since
+        .and_then(|d| d.date_naive().pred_opt())
+        .map(|d| d.to_string());
+    let latest = before
+        .and_then(|d| d.date_naive().succ_opt())
+        .map(|d| format!("{d}~"));
     let subject_pattern = filter
         .subject_pattern
         .as_ref()
         .map(|pattern| format!("%{pattern}%"));
     let cwd_like = filter.cwd.as_ref().map(|value| format!("%{value}%"));
-    let limit = filter.limit.unwrap_or(10).max(1);
+    let limit = usize::try_from(filter.limit.unwrap_or(10))
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| GaalError::ParseError("--limit must be at least 1".to_string()))?;
     let failed_only = if filter.failed_only { 1_i64 } else { 0_i64 };
 
     // Build a fact_type IN (...) clause from the enum-derived strings.
@@ -1409,20 +1650,23 @@ pub fn query_who(conn: &Connection, filter: &WhoFilter) -> Result<Vec<WhoResult>
     let sql = format!(
         r#"
             SELECT
+                f.id,
                 f.session_id,
                 s.engine,
                 f.ts,
                 f.fact_type,
                 f.subject,
                 f.detail,
+                f.exit_code,
+                f.success,
                 h.headline,
                 COALESCE(s.session_type, 'standalone') AS session_type,
                 s.parent_id
             FROM facts f
             INNER JOIN sessions s ON s.id = f.session_id
             LEFT JOIN handoffs h ON h.session_id = f.session_id
-            WHERE (:since IS NULL OR f.ts >= :since)
-              AND (:before IS NULL OR f.ts <= :before)
+            WHERE f.ts >= COALESCE(:since, '')
+              AND f.ts <= COALESCE(:before, '~')
               AND (:engine IS NULL OR s.engine = :engine)
               AND (:cwd_like IS NULL OR s.cwd LIKE :cwd_like)
               AND (
@@ -1443,49 +1687,78 @@ pub fn query_who(conn: &Connection, filter: &WhoFilter) -> Result<Vec<WhoResult>
                     OR f.success = 0
                   )
               AND {fact_type_clause}
-            ORDER BY f.ts DESC, f.id DESC
-            LIMIT :limit
+            ORDER BY f.fact_type DESC, f.ts DESC, f.id DESC
             "#,
     );
 
     let mut stmt = conn.prepare(&sql).map_err(db_err)?;
 
+    // Read idx_facts_type_ts backwards to see recent candidates early.
+    // Resolve column names once before walking potentially millions of rows.
+    let time_col = stmt.column_index("ts").map_err(db_err)?;
+    let id_col = stmt.column_index("id").map_err(db_err)?;
+    let kind_col = stmt.column_index("fact_type").map_err(db_err)?;
+    let subject_col = stmt.column_index("subject").map_err(db_err)?;
+    let detail_col = stmt.column_index("detail").map_err(db_err)?;
     let mut rows = stmt
         .query(named_params! {
-            ":since": filter.since.as_deref(),
-            ":before": filter.before.as_deref(),
+            ":since": earliest,
+            ":before": latest,
             ":engine": filter.engine.as_deref(),
             ":cwd_like": cwd_like.as_deref(),
             ":subject_pattern": subject_pattern.as_deref(),
             ":tag": filter.tag.as_deref(),
             ":failed_only": failed_only,
-            ":limit": limit,
         })
         .map_err(db_err)?;
 
-    // Safety-net post-filter: keeps the allowed_types check in case the SQL
-    // clause and the caller's intent ever drift apart.
-    let allowed_types: Option<HashSet<String>> = if filter.fact_types.is_empty() {
-        None
-    } else {
-        Some(
-            filter
-                .fact_types
-                .iter()
-                .map(|fact_type| fact_type.as_str().to_string())
-                .collect(),
-        )
-    };
-
-    let mut out = Vec::new();
+    let mut retained = BTreeMap::new();
+    let mut total = 0;
     while let Some(row) = rows.next().map_err(db_err)? {
+        let text = |column: usize| {
+            let value = row.get_ref(column).map_err(db_err)?;
+            value.as_str_or_null().map_err(|err| {
+                db_err(rusqlite::Error::FromSqlConversionFailure(
+                    column,
+                    value.data_type(),
+                    Box::new(err),
+                ))
+            })
+        };
+        let ts = text(time_col)?.unwrap_or_default();
+        let Ok(time) = DateTime::parse_from_rfc3339(ts) else {
+            continue;
+        };
+        if since.is_some_and(|start| time < start) || before.is_some_and(|end| time > end) {
+            continue;
+        }
+        let candidate = WhoCandidate {
+            fact_type: text(kind_col)?.unwrap_or_default(),
+            subject: text(subject_col)?,
+            detail: text(detail_col)?,
+        };
+        if !accepts(candidate) {
+            continue;
+        }
+        total += 1;
+        let id: i64 = row.get(id_col).map_err(db_err)?;
+        let key = (time, id);
+        if retained.len() == limit
+            && retained
+                .first_key_value()
+                .is_some_and(|(oldest, _)| key <= *oldest)
+        {
+            continue;
+        }
         let result = WhoResult {
             session_id: row.get("session_id").map_err(db_err)?,
             engine: row.get("engine").map_err(db_err)?,
-            ts: row.get("ts").map_err(db_err)?,
+            ts: ts.to_owned(),
             fact_type: row.get("fact_type").map_err(db_err)?,
             subject: row.get("subject").map_err(db_err)?,
             detail: row.get("detail").map_err(db_err)?,
+            exit_code: row.get("exit_code").map_err(db_err)?,
+            success: row.get("success").map_err(db_err)?,
             session_headline: row.get("headline").map_err(db_err)?,
             session_type: row
                 .get::<_, Option<String>>("session_type")
@@ -1494,19 +1767,13 @@ pub fn query_who(conn: &Connection, filter: &WhoFilter) -> Result<Vec<WhoResult>
             parent_id: row.get("parent_id").map_err(db_err)?,
         };
 
-        if let Some(types) = &allowed_types {
-            if !types.contains(&result.fact_type) {
-                continue;
-            }
-        }
-
-        out.push(result);
-        if out.len() as i64 >= limit {
-            break;
+        retained.insert(key, result);
+        if retained.len() > limit {
+            retained.pop_first();
         }
     }
 
-    Ok(out)
+    Ok((retained.into_values().rev().collect(), total))
 }
 
 /// Return high-level index status and row counts.
@@ -1660,31 +1927,6 @@ pub fn estimate_session_cost(row: &SessionRow) -> f64 {
     (cost * 100.0).round() / 100.0
 }
 
-struct FactPayload {
-    session_id: String,
-    ts: String,
-    turn_number: Option<i64>,
-    fact_type: String,
-    subject: Option<String>,
-    detail: Option<String>,
-    exit_code: Option<i64>,
-    success: Option<i64>,
-}
-
-fn fact_payload(fact: &Fact) -> Result<FactPayload, GaalError> {
-    let map = to_json_object(fact)?;
-    Ok(FactPayload {
-        session_id: required_json_string(&map, "session_id")?,
-        ts: required_json_string(&map, "ts")?,
-        turn_number: optional_json_i64(&map, "turn_number"),
-        fact_type: required_json_string(&map, "fact_type")?,
-        subject: optional_json_string(&map, "subject"),
-        detail: optional_json_string(&map, "detail"),
-        exit_code: optional_json_i64(&map, "exit_code"),
-        success: optional_json_i64_or_bool(&map, "success"),
-    })
-}
-
 fn to_json_object<T: Serialize>(value: &T) -> Result<JsonMap<String, Value>, GaalError> {
     let serialized = serde_json::to_value(value)
         .map_err(|e| GaalError::Internal(format!("serialization error: {e}")))?;
@@ -1730,19 +1972,6 @@ fn optional_json_i64(map: &JsonMap<String, Value>, key: &str) -> Option<i64> {
     value.as_str().and_then(|text| text.parse::<i64>().ok())
 }
 
-fn optional_json_i64_or_bool(map: &JsonMap<String, Value>, key: &str) -> Option<i64> {
-    let value = map.get(key)?;
-    if value.is_null() {
-        return None;
-    }
-
-    if let Some(bool_value) = value.as_bool() {
-        return Some(if bool_value { 1 } else { 0 });
-    }
-
-    optional_json_i64(map, key)
-}
-
 fn optional_json_text(
     map: &JsonMap<String, Value>,
     key: &str,
@@ -1762,17 +1991,6 @@ fn insert_opt_string(map: &mut JsonMap<String, Value>, key: &str, value: Option<
     match value {
         Some(text) => {
             map.insert(key.to_string(), Value::String(text));
-        }
-        None => {
-            map.insert(key.to_string(), Value::Null);
-        }
-    }
-}
-
-fn insert_opt_i64(map: &mut JsonMap<String, Value>, key: &str, value: Option<i64>) {
-    match value {
-        Some(int_value) => {
-            map.insert(key.to_string(), Value::Number(Number::from(int_value)));
         }
         None => {
             map.insert(key.to_string(), Value::Null);
@@ -1896,7 +2114,7 @@ fn canonical_session_id_exists(conn: &Connection, id: &str) -> Result<bool, Gaal
     .map_err(db_err)
 }
 
-fn table_exists(conn: &Connection, table_name: &str) -> Result<bool, GaalError> {
+pub(crate) fn table_exists(conn: &Connection, table_name: &str) -> Result<bool, GaalError> {
     conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
         [table_name],

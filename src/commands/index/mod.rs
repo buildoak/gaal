@@ -1,6 +1,11 @@
 //! `gaal index` — build, manage, and inspect the session index.
 
+mod codex;
+mod legacy;
 mod recover_orphans;
+mod repair;
+
+pub(crate) use codex::{indexed_codex_stamp, CodexSourceStamp};
 
 pub use recover_orphans::{run_recover_orphans, RecoverOrphansArgs};
 
@@ -24,7 +29,6 @@ use crate::db::queries::{
     insert_facts_batch, replace_grok_source_state, resolve_session_ids, set_meta, upsert_session,
     SessionRow,
 };
-use crate::discovery::codex::truncate_codex_id;
 use crate::discovery::{discover_sessions_with_cutoff, DiscoveredSession};
 use crate::error::GaalError;
 use crate::model::Fact;
@@ -55,6 +59,8 @@ pub struct BackfillArgs {
     pub since: Option<String>,
     /// Re-index even when the file size has not changed.
     pub force: bool,
+    /// Preview candidates without opening a writable DB or generating artifacts.
+    pub dry_run: bool,
     /// Also generate session markdown files during backfill.
     pub with_markdown: bool,
     /// Write session markdown files to this directory instead of the default gaal data dir.
@@ -81,6 +87,8 @@ struct BackfillSummary {
     indexed: usize,
     skipped: usize,
     errors: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unmatched_codex_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     markdown_written: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -111,8 +119,17 @@ pub(crate) enum IndexOutcome {
 ///   - A per-engine failure leaves that engine's cursor untouched so the next
 ///     run retries the missed window; the other engines still advance.
 ///   - `--engine` filter continues to work — only the requested engine runs.
-///   - `--since` filter is honored on top of the mtime gate (additive).
+///   - Explicit --since/--force scans bypass the mtime gate. A filtered
+///     scan must never advance the engine-wide cursor past excluded files.
 pub fn run_backfill(args: BackfillArgs) -> Result<(), GaalError> {
+    let engine_filter = parse_engine_filter(args.engine.as_deref())?;
+    let engines = engine_filter
+        .map(|engine| vec![engine])
+        .unwrap_or_else(backfill_engines);
+    if args.dry_run {
+        return repair::preview(&args, &engines);
+    }
+
     // Resolve output_dir: CLI arg > config default > None.
     let output_dir = args
         .output_dir
@@ -122,12 +139,12 @@ pub fn run_backfill(args: BackfillArgs) -> Result<(), GaalError> {
     let with_markdown = args.with_markdown || output_dir.is_some();
 
     let mut conn = open_db()?;
-    let engine_filter = parse_engine_filter(args.engine.as_deref())?;
 
     let mut summary = BackfillSummary {
         indexed: 0,
         skipped: 0,
         errors: 0,
+        unmatched_codex_ids: Vec::new(),
         markdown_written: if output_dir.is_some() { Some(0) } else { None },
         markdown_skipped: if output_dir.is_some() { Some(0) } else { None },
     };
@@ -137,51 +154,63 @@ pub fn run_backfill(args: BackfillArgs) -> Result<(), GaalError> {
     let invalid_codex_error_sessions = load_codex_invalid_error_sessions(&conn)?;
 
     let run_start = SystemTime::now();
-    let engines = engine_filter
-        .map(|engine| vec![engine])
-        .unwrap_or_else(backfill_engines);
-    let mut any_engine_indexed = false;
-
+    let mut completed_repair = None;
     for engine in engines {
         let cursor_key = backfill_cursor_key(engine);
-        let cursor = get_meta(&conn, cursor_key)
-            .map_err(GaalError::from)?
-            .and_then(|raw| parse_unix_seconds(&raw));
-        let newer_than = cursor.and_then(|c| c.checked_sub(BACKFILL_CURSOR_SAFETY_MARGIN));
-
-        match run_engine_pass(
+        let pending = repair::begin(
+            &conn,
+            engine,
+            args.force,
+            args.since.as_deref(),
+            engine_filter == Some(Engine::Codex),
+        )?;
+        let newer_than = repair::cutoff(&conn, engine, args.force, args.since.as_deref())?;
+        let errors_before = summary.errors;
+        if let Err(err) = run_engine_pass(
             &mut conn,
             engine,
             newer_than,
             args.since.as_deref(),
-            args.force,
+            repair::Intent::backfill(args.force, pending.as_deref()),
             with_markdown,
             output_dir.as_deref(),
             &invalid_codex_error_sessions,
             &mut summary,
         ) {
-            Ok(indexed_any) => {
-                any_engine_indexed |= indexed_any;
-                // Advance cursor only on successful pass completion.
-                let secs = unix_seconds(run_start);
-                if let Err(err) = set_meta(&conn, cursor_key, &secs.to_string()) {
-                    eprintln!(
-                        "warning: failed to persist backfill cursor for {:?}: {}",
-                        engine, err
-                    );
+            eprintln!("engine {engine:?} stalled: {err}");
+            summary.errors += 1;
+        }
+
+        if engine == Engine::Codex {
+            codex::restore_parent_links(&mut conn)?;
+        }
+        if summary.errors == errors_before {
+            if pending.as_deref().is_some_and(repair::consolidates_aliases) {
+                legacy::repair(&mut conn)?;
+                // Report only IDs still unmatched after alias consolidation.
+                let mut remaining = Vec::new();
+                for id in summary.unmatched_codex_ids {
+                    if get_session(&conn, &id)?.is_some() {
+                        remaining.push(id);
+                    }
                 }
+                summary.unmatched_codex_ids = remaining;
             }
-            Err(err) => {
-                eprintln!("engine {:?} stalled: {}", engine, err);
-                summary.errors += 1;
-                // Cursor stays put — next run retries the missed window.
+            if args.since.is_none() {
+                set_meta(&conn, cursor_key, &unix_seconds(run_start).to_string())?;
             }
+            if pending.is_some() {
+                completed_repair = pending;
+            }
+        } else if engine == Engine::Codex {
+            repair::request_rescan(&conn)?;
         }
     }
 
     promote_codex_coordinators(&mut conn)?;
-    if any_engine_indexed {
-        search::build_search_index(&conn)?;
+    refresh_search(&conn)?;
+    if let Some(token) = completed_repair {
+        repair::complete(&conn, &token)?;
     }
 
     if let Some(output_dir) = &output_dir {
@@ -197,7 +226,8 @@ pub fn run_backfill(args: BackfillArgs) -> Result<(), GaalError> {
         }
     }
 
-    print_json(&summary).map_err(GaalError::from)
+    print_json(&summary).map_err(GaalError::from)?;
+    repair::check_errors(engine_filter, summary.errors)
 }
 
 fn backfill_engines() -> Vec<Engine> {
@@ -234,34 +264,38 @@ fn parse_unix_seconds(raw: &str) -> Option<SystemTime> {
 }
 
 /// Run one engine's pass: discover (with mtime cutoff), iterate, index.
-///
-/// Returns `Ok(true)` when at least one session was indexed this pass.
 #[allow(clippy::too_many_arguments)]
 fn run_engine_pass(
     conn: &mut Connection,
     engine: Engine,
     newer_than: Option<SystemTime>,
     since: Option<&str>,
-    force: bool,
+    intent: repair::Intent<'_>,
     with_markdown: bool,
     output_dir: Option<&Path>,
     invalid_codex_error_sessions: &HashSet<String>,
     summary: &mut BackfillSummary,
-) -> Result<bool, GaalError> {
-    let mut sessions =
-        discover_sessions_with_cutoff(Some(engine), newer_than).map_err(GaalError::from)?;
-    if let Some(since) = since {
-        sessions.retain(|session| session_on_or_after(session, since));
+) -> Result<(), GaalError> {
+    let repair::Inventory {
+        sessions,
+        ambiguous,
+        unmatched,
+    } = repair::candidates(conn, engine, newer_than, since)?;
+    summary.errors += ambiguous;
+    if let Some(unmatched) = unmatched {
+        summary.unmatched_codex_ids = unmatched;
     }
-
     let total = sessions.len();
-    let mut indexed_any = false;
 
     for (idx, session) in sessions.into_iter().enumerate() {
-        match index_discovered_session(conn, &session, force, invalid_codex_error_sessions) {
+        match index_with_intent(
+            conn,
+            &session,
+            intent.for_source(&session),
+            invalid_codex_error_sessions,
+        ) {
             Ok(IndexOutcome::Indexed) => {
                 summary.indexed += 1;
-                indexed_any = true;
                 eprintln!(
                     "[{}/{}] indexed {} ({})",
                     idx + 1,
@@ -314,10 +348,10 @@ fn run_engine_pass(
                         }
                     }
                 } else if with_markdown {
-                    // No output-dir: generate markdown to default gaal data dir
-                    // if the file doesn't already exist.
+                    // Refresh a missing or stale internal cache, but leave
+                    // external exports under the caller's overwrite policy.
                     match default_session_markdown_path(conn, &session) {
-                        Ok(md_path) if !md_path.exists() => {
+                        Ok(md_path) if needs_internal_markdown(conn, &session, &md_path) => {
                             match generate_session_markdown(conn, &session) {
                                 Ok(md_path) => {
                                     eprintln!("  -> markdown: {}", md_path.display());
@@ -335,6 +369,9 @@ fn run_engine_pass(
                 }
             }
             Err(err) => {
+                if engine == Engine::Codex {
+                    set_meta(conn, &codex::retry_key(&session.id), "1")?;
+                }
                 summary.errors += 1;
                 eprintln!(
                     "[{}/{}] error {} ({}): {}",
@@ -348,16 +385,90 @@ fn run_engine_pass(
         }
     }
 
-    Ok(indexed_any)
+    Ok(())
 }
 
 /// Run `gaal index status`.
 pub fn run_status(human: bool) -> Result<(), GaalError> {
-    let conn = open_db()?;
+    let conn = crate::db::open_preview_db()?;
     let status = get_index_status(&conn)?;
     let grok = get_grok_diagnostic_summary(&conn)?;
+    let coverage = crate::commands::recall::coverage_status(&conn)?;
+    let has_meta = crate::db::queries::table_exists(&conn, "meta")?;
+    let lookup = |key: &str| {
+        if has_meta {
+            get_meta(&conn, key)
+        } else {
+            Ok(None)
+        }
+    };
+    let cursor = lookup(backfill_cursor_key(Engine::Codex))?
+        .and_then(|value| value.parse::<i64>().ok())
+        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0));
+    let pending_search = lookup(SEARCH_PENDING)?.is_some();
+    let needs_rescan = lookup("codex:rescan")?.is_some();
+    let pending = |pattern: &str| -> rusqlite::Result<i64> {
+        if !has_meta {
+            return Ok(0);
+        }
+        conn.query_row(
+            "SELECT count(*) FROM meta WHERE key GLOB ?1",
+            [pattern],
+            |r| r.get(0),
+        )
+    };
+    // Older databases can contain assignments under retired IDs. Surface
+    // these for human reconciliation without guessing which thread owns them.
+    let (orphaned_tags, orphaned_ids): (i64, i64) =
+        if crate::db::queries::table_exists(&conn, "session_tags")? {
+            conn.query_row(
+                "SELECT count(*), count(DISTINCT t.session_id) FROM session_tags t
+                 WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id=t.session_id)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+        } else {
+            (0, 0)
+        };
+    let sources: i64 = if has_meta {
+        conn.query_row(
+            "SELECT count(*) FROM sessions s JOIN meta m ON m.key='codex:source:' || s.id
+             WHERE s.engine='codex'",
+            [],
+            |r| r.get(0),
+        )?
+    } else {
+        0
+    };
+    let retries = pending("codex:retry:*")?;
+    let unresolved_parents = pending("codex:parent:*")?;
     if human {
         print_status_human(&status, &grok);
+        if orphaned_tags > 0 {
+            println!("{orphaned_tags} tag assignments refer to {orphaned_ids} missing session IDs. Review their provenance before remapping.");
+        }
+        println!(
+            "Codex scan cursor: {}",
+            cursor
+                .map(|ts| ts.to_rfc3339())
+                .unwrap_or_else(|| "-".into())
+        );
+        println!("Codex source checkpoints: {sources}  retries: {retries}  unresolved parents: {unresolved_parents}");
+        if needs_rescan {
+            println!(
+                "Codex rescan required. Preview with gaal index backfill --engine codex --dry-run"
+            );
+        }
+        if pending_search {
+            println!("Search refresh pending. Run gaal index backfill before relying on search.");
+        }
+        println!(
+            "Last handoff: {}",
+            coverage["last_generated_at"].as_str().unwrap_or("-")
+        );
+        let recent = &coverage["by_scope"]["recent_leads_7d"];
+        println!("Lead sessions active in 7 days: {} total, {} current handoffs, {} stale, {} unknown, {} absent",
+            recent["total"],recent["current"],recent["stale"],recent["unknown"],recent["absent"]);
         return Ok(());
     }
 
@@ -371,6 +482,18 @@ pub fn run_status(human: bool) -> Result<(), GaalError> {
         "last_indexed_at": status.last_indexed_at,
         "oldest_session": status.oldest_session,
         "newest_session": status.newest_session,
+        "handoff_coverage": coverage,
+        "codex": {
+            "scan_cursor_at": cursor,
+            "scan_cursor_age_seconds": cursor.map(|at| (chrono::Utc::now()-at).num_seconds().max(0)),
+            "source_checkpoints": sources,
+            "retry_count": retries,
+            "unresolved_parents": unresolved_parents,
+            "rescan_required": needs_rescan,
+        },
+        "search_refresh_pending": pending_search,
+        "orphaned_tag_assignments": orphaned_tags,
+        "orphaned_tag_session_ids": orphaned_ids,
         "grok": grok
     });
     print_json(&payload).map_err(GaalError::from)
@@ -431,6 +554,35 @@ pub fn run_reindex(args: ReindexArgs) -> Result<(), GaalError> {
     };
     let existing = get_session(&conn, &resolved_id)?
         .ok_or_else(|| GaalError::NotFound(resolved_id.clone()))?;
+    if existing.engine == "codex" {
+        let source = codex::known_source(&existing)?;
+        if matches!(
+            index_with_intent(
+                &mut conn,
+                &source,
+                repair::Intent::backfill(true, None),
+                &HashSet::new()
+            )?,
+            IndexOutcome::Skipped
+        ) {
+            return Err(GaalError::ParseError(
+                "no complete Codex records to reindex".into(),
+            ));
+        }
+        codex::restore_parent_links(&mut conn)?;
+        promote_codex_coordinators(&mut conn)?;
+        refresh_search(&conn)?;
+        let facts = conn.query_row(
+            "SELECT count(*) FROM facts WHERE session_id=?1",
+            [&existing.id],
+            |row| row.get::<_, usize>(0),
+        )?;
+        return print_json(&ReindexSummary {
+            session_id: existing.id,
+            facts,
+        })
+        .map_err(GaalError::from);
+    }
     let path = PathBuf::from(&existing.jsonl_path);
     if !path.exists() {
         return Err(GaalError::NotFound(existing.jsonl_path));
@@ -477,8 +629,9 @@ pub fn run_reindex(args: ReindexArgs) -> Result<(), GaalError> {
     if let Some(state) = &source_state {
         replace_grok_source_state(&tx, &existing.id, state)?;
     }
+    mark_search_pending(&tx)?;
     tx.commit().map_err(GaalError::from)?;
-    search::build_search_index(&conn)?;
+    refresh_search(&conn)?;
 
     let payload = ReindexSummary {
         session_id: existing.id,
@@ -489,14 +642,18 @@ pub fn run_reindex(args: ReindexArgs) -> Result<(), GaalError> {
 
 /// Run `gaal index prune`.
 pub fn run_prune(args: PruneArgs) -> Result<(), GaalError> {
-    let conn = open_db()?;
-    let deleted = conn
+    let mut conn = open_db()?;
+    let tx = conn.savepoint_with_name("prune")?;
+    codex::remember_prune(&tx, &args.before)?;
+    let deleted = tx
         .execute(
             "DELETE FROM facts WHERE ts < :before",
             named_params! { ":before": &args.before },
         )
         .map_err(GaalError::from)?;
-    search::build_search_index(&conn)?;
+    mark_search_pending(&tx)?;
+    tx.commit()?;
+    refresh_search(&conn)?;
 
     let payload = json!({
         "before": args.before,
@@ -505,12 +662,41 @@ pub fn run_prune(args: PruneArgs) -> Result<(), GaalError> {
     print_json(&payload).map_err(GaalError::from)
 }
 
-pub(crate) fn index_discovered_session(
-    conn: &mut rusqlite::Connection,
+// Search is a derived artifact outside SQLite. Persist an invalidation token
+// alongside every successful write. A failed build, process exit or concurrent
+// writer then leaves a durable request for the next pass, even with no new data.
+pub(super) const SEARCH_PENDING: &str = "search:pending";
+
+fn mark_search_pending(conn: &Connection) -> Result<(), GaalError> {
+    set_meta(conn, SEARCH_PENDING, &rand::random::<u128>().to_string())?;
+    Ok(())
+}
+
+fn refresh_search(conn: &Connection) -> Result<(), GaalError> {
+    let pending = get_meta(conn, SEARCH_PENDING)?;
+    if pending.is_some() || search::needs_rebuild() {
+        search::build_search_index(conn)?;
+        if let Some(token) = pending {
+            conn.execute(
+                "DELETE FROM meta WHERE key=?1 AND value=?2",
+                [SEARCH_PENDING, &token],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+struct IndexPlan {
+    existing: Option<SessionRow>,
+    force_full: bool,
+}
+
+fn index_plan(
+    conn: &Connection,
     discovered: &DiscoveredSession,
-    force: bool,
+    intent: repair::Intent<'_>,
     invalid_codex_error_sessions: &HashSet<String>,
-) -> Result<IndexOutcome, GaalError> {
+) -> Result<Option<IndexPlan>, GaalError> {
     let existing = get_session(conn, &discovered.id)?;
     let collision_policy = existing
         .as_ref()
@@ -529,31 +715,66 @@ pub(crate) fn index_discovered_session(
         .unwrap_or(false)
         || collision_policy == IndexCollisionPolicy::ForceFullReparse;
 
-    if let Some(row) = existing.as_ref() {
-        if !force
-            && !existing_peak_context_suspicious
-            && !existing_needs_full_reparse
-            && row.last_indexed_offset == file_size_i64
-        {
-            return Ok(IndexOutcome::Skipped);
+    let force_full = intent.force
+        || existing_peak_context_suspicious
+        || existing_needs_full_reparse
+        || (discovered.engine == Engine::Codex
+            && get_meta(conn, &codex::retry_key(&discovered.id))?.is_some());
+    if !force_full {
+        if let Some(row) = existing.as_ref() {
+            let current = if discovered.engine == Engine::Codex {
+                codex::already_scanned(conn, discovered, row, intent.generation)?
+            } else {
+                row.last_indexed_offset == file_size_i64
+            };
+            if current {
+                return Ok(None);
+            }
         }
     }
+    Ok(Some(IndexPlan {
+        existing,
+        force_full,
+    }))
+}
 
-    let should_incremental = existing
-        .as_ref()
-        .map(|row| {
-            !force
-                && !existing_needs_full_reparse
-                && row.peak_context <= SUSPICIOUS_PEAK_CONTEXT_THRESHOLD
-                && row.last_indexed_offset >= 0
-                && (row.last_indexed_offset as u64) < discovered.file_size
-                && discovered.engine != Engine::Gemini
-                && discovered.engine != Engine::Agy
-                && discovered.engine != Engine::Hermes
-                && discovered.engine != Engine::Grok
-        })
-        .unwrap_or(false);
+pub(crate) fn index_discovered_session(
+    conn: &mut rusqlite::Connection,
+    discovered: &DiscoveredSession,
+    force: bool,
+    invalid_codex_error_sessions: &HashSet<String>,
+) -> Result<IndexOutcome, GaalError> {
+    // A handoff can request a fresh parse but cannot undo an explicit prune.
+    let intent = repair::Intent {
+        force,
+        restore_pruned: false,
+        generation: None,
+    };
+    index_with_intent(conn, discovered, intent, invalid_codex_error_sessions)
+}
 
+fn index_with_intent(
+    conn: &mut rusqlite::Connection,
+    discovered: &DiscoveredSession,
+    intent: repair::Intent<'_>,
+    invalid_codex_error_sessions: &HashSet<String>,
+) -> Result<IndexOutcome, GaalError> {
+    let Some(IndexPlan {
+        existing,
+        force_full,
+    }) = index_plan(conn, discovered, intent, invalid_codex_error_sessions)?
+    else {
+        return Ok(IndexOutcome::Skipped);
+    };
+    if discovered.engine == Engine::Codex {
+        return codex::index(conn, discovered, existing.as_ref(), force_full, intent);
+    }
+    let file_size_i64 = u64_to_i64(discovered.file_size)?;
+    let should_incremental = discovered.engine == Engine::Claude
+        && !force_full
+        && existing.as_ref().is_some_and(|row| {
+            row.last_indexed_offset >= 0 && row.last_indexed_offset < file_size_i64
+        });
     if should_incremental {
         let existing_row = existing.ok_or_else(|| {
             GaalError::Internal("missing existing row for incremental parse".to_string())
@@ -569,16 +790,6 @@ pub(crate) fn index_discovered_session(
             &discovered.path,
             new_offset,
         )?;
-        let mut merged_row = merged_row;
-        apply_codex_subagent_link(
-            &mut merged_row,
-            discovered,
-            parsed_delta
-                .meta
-                .agent_role
-                .clone()
-                .or_else(|| existing_row.subagent_type.clone()),
-        );
         let normalized_facts = normalize_facts(parsed_delta.facts, &existing_row.id);
 
         // Wrap upsert + facts + links in a single savepoint to reduce lock
@@ -592,6 +803,7 @@ pub(crate) fn index_discovered_session(
         if !normalized_facts.is_empty() {
             insert_facts_batch(&tx, &normalized_facts)?;
         }
+        mark_search_pending(&tx)?;
         tx.commit().map_err(GaalError::from)?;
         if discovered.engine == Engine::Claude {
             let parent_id = merged_row.id.clone();
@@ -634,7 +846,6 @@ pub(crate) fn index_discovered_session(
     if let Some(row) = existing.as_ref() {
         session_row.session_type = row.session_type.clone();
     }
-    apply_codex_subagent_link(&mut session_row, discovered, parsed.meta.agent_role.clone());
     apply_hermes_lineage(&mut session_row, discovered);
     let facts = normalize_facts(parsed.facts, target_id);
     let source_state = (discovered.engine == Engine::Grok)
@@ -663,6 +874,7 @@ pub(crate) fn index_discovered_session(
     if let Some(state) = &source_state {
         replace_grok_source_state(&tx, target_id, state)?;
     }
+    mark_search_pending(&tx)?;
     tx.commit().map_err(GaalError::from)?;
     if discovered.engine == Engine::Claude {
         let parent_id = session_row.id.clone();
@@ -898,6 +1110,16 @@ fn resolve_index_collision(
         return Ok(IndexCollisionPolicy::Safe);
     }
 
+    if discovered_engine == "codex" {
+        use crate::discovery::codex::rollout_uuid;
+        return match (rollout_uuid(Path::new(existing_path)), rollout_uuid(discovered_path)) {
+            (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => Ok(IndexCollisionPolicy::ForceFullReparse),
+            _ => Err(GaalError::Internal(format!(
+                "index collision for codex session {session_id}: cannot verify the same UUID for {existing_path} and {}",
+                discovered_path.display()
+            ))),
+        };
+    }
     if discovered_engine == "agy" {
         let existing_uuid = extract_agy_full_uuid_from_path(Path::new(existing_path), session_id);
         let discovered_uuid = extract_agy_full_uuid_from_path(discovered_path, session_id);
@@ -1120,20 +1342,6 @@ fn build_incremental_session_row(
     })
 }
 
-fn apply_codex_subagent_link(
-    session_row: &mut SessionRow,
-    discovered: &DiscoveredSession,
-    subagent_type: Option<String>,
-) {
-    let Some(forked_from_id) = discovered.forked_from_id.as_deref() else {
-        return;
-    };
-
-    session_row.session_type = "subagent".to_string();
-    session_row.parent_id = Some(truncate_codex_id(forked_from_id));
-    session_row.subagent_type = subagent_type;
-}
-
 fn apply_hermes_lineage(session_row: &mut SessionRow, discovered: &DiscoveredSession) {
     if discovered.engine != Engine::Hermes {
         return;
@@ -1189,6 +1397,15 @@ fn default_session_markdown_path(
         .join(format!("{artifact_id}.md")))
 }
 
+fn needs_internal_markdown(conn: &Connection, session: &DiscoveredSession, output: &Path) -> bool {
+    if session.engine != Engine::Codex {
+        return !output.exists();
+    }
+    crate::source::validate_codex_source(conn, &session.id, &session.path).is_err()
+        || !CodexSourceStamp::read(&session.path)
+            .is_ok_and(|stamp| super::transcript::current_codex_markdown(output, &stamp))
+}
+
 /// Generate a session markdown file from raw JSONL during backfill.
 ///
 /// Writes the rendered markdown to `~/.gaal/data/{engine}/sessions/YYYY/MM/DD/{id}.md`.
@@ -1205,25 +1422,15 @@ fn generate_session_markdown(
         ));
     }
 
-    let markdown = render_discovered_markdown(conn, discovered)?;
-
-    let engine = discovered.engine.to_string();
-    let (year, month, day) = extract_date_parts(started_at);
-    let artifact_id = crate::db::queries::display_id_for_session(conn, &engine, &discovered.id)?;
-
-    let md_path = gaal_home()
-        .join("data")
-        .join(engine)
-        .join("sessions")
-        .join(year)
-        .join(month)
-        .join(day)
-        .join(format!("{artifact_id}.md"));
-
+    let md_path = default_session_markdown_path(conn, discovered)?;
+    let (markdown, captured) = verified_markdown(conn, discovered)?;
     if let Some(parent) = md_path.parent() {
-        fs::create_dir_all(parent).map_err(GaalError::from)?;
+        fs::create_dir_all(parent)?;
     }
-    crate::util::atomic_write(&md_path, &markdown).map_err(GaalError::from)?;
+    crate::util::atomic_write(&md_path, &markdown)?;
+    if let Some(before) = captured {
+        super::transcript::write_source_stamp(&md_path, &discovered.path, before)?;
+    }
     Ok(md_path)
 }
 
@@ -1266,13 +1473,38 @@ fn write_session_markdown_to_dir(
         return Ok(WriteOutcome::Skipped);
     }
 
-    let markdown = render_discovered_markdown(conn, discovered)?;
+    let (markdown, _) = verified_markdown(conn, discovered)?;
 
     if let Some(parent) = md_path.parent() {
         fs::create_dir_all(parent).map_err(GaalError::from)?;
     }
     crate::util::atomic_write(&md_path, &markdown).map_err(GaalError::from)?;
     Ok(WriteOutcome::Written(md_path))
+}
+
+/// A rollout can be archived or replaced between indexing and rendering.
+/// A changed source must not overwrite a good transcript or a user's export.
+fn verified_markdown(
+    conn: &Connection,
+    session: &DiscoveredSession,
+) -> Result<(String, Option<CodexSourceStamp>), GaalError> {
+    let before = if session.engine == Engine::Codex {
+        let stamp = CodexSourceStamp::read(&session.path)?;
+        crate::source::validate_codex_source(conn, &session.id, &session.path)?;
+        Some(stamp)
+    } else {
+        None
+    };
+    let markdown = render_discovered_markdown(conn, session)?;
+    if let Some(captured) = before.as_ref() {
+        if CodexSourceStamp::read(&session.path)? != *captured {
+            return Err(GaalError::ParseError(format!(
+                "Codex source for {} changed while rendering, retaining prior Markdown",
+                session.id
+            )));
+        }
+    }
+    Ok((markdown, before))
 }
 
 fn render_discovered_markdown(

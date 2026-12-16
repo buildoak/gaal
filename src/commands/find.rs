@@ -1,5 +1,5 @@
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::fs;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -18,6 +18,8 @@ pub struct FindArgs {
     pub human: bool,
     /// Optional engine filter.
     pub engine: Option<String>,
+    /// Include cold Codex rollouts after trying plain files.
+    pub include_compressed: bool,
 }
 
 /// Find the first JSONL session file containing the provided salt token (`find-salt` command).
@@ -26,13 +28,19 @@ pub fn run(args: FindArgs) -> Result<(), GaalError> {
         return Err(GaalError::NotFound(args.salt));
     };
 
+    let codex = crate::discovery::codex::codex_home().unwrap_or_else(|| home.join(".codex"));
     let roots = [
         (
             "claude",
             home.join(".claude").join("projects"),
             SaltRootKind::AnyJsonl,
         ),
-        ("codex", home.join(".codex"), SaltRootKind::AnyJsonl),
+        ("codex", codex.join("sessions"), SaltRootKind::CodexPlain),
+        (
+            "codex",
+            codex.join("archived_sessions"),
+            SaltRootKind::CodexPlain,
+        ),
         (
             "agy",
             home.join(".gemini").join("antigravity-cli").join("brain"),
@@ -43,9 +51,22 @@ pub fn run(args: FindArgs) -> Result<(), GaalError> {
             grok_sessions_root(&home),
             SaltRootKind::GrokVisibleSources,
         ),
+        (
+            "codex",
+            codex.join("sessions"),
+            SaltRootKind::CodexCompressed,
+        ),
+        (
+            "codex",
+            codex.join("archived_sessions"),
+            SaltRootKind::CodexCompressed,
+        ),
     ];
 
     for (engine_name, root, root_kind) in roots {
+        if matches!(root_kind, SaltRootKind::CodexCompressed) && !args.include_compressed {
+            continue;
+        }
         if args
             .engine
             .as_deref()
@@ -95,6 +116,8 @@ pub fn run(args: FindArgs) -> Result<(), GaalError> {
 #[derive(Copy, Clone)]
 enum SaltRootKind {
     AnyJsonl,
+    CodexPlain,
+    CodexCompressed,
     AgyBrainTranscripts,
     GrokVisibleSources,
 }
@@ -117,31 +140,24 @@ struct Enrichment {
 fn to_db_id(raw_id: &str, engine: &str) -> String {
     match engine {
         "claude" => raw_id.chars().take(8).collect(),
-        "codex" => {
-            // Codex filenames: rollout-<timestamp>-<uuid>.jsonl
-            // Extract UUID portion (last 36 chars of stem, or the whole thing),
-            // strip dashes, take last 8 hex chars.
-            let uuid_part = if raw_id.len() > 36 {
-                &raw_id[raw_id.len() - 36..]
-            } else {
-                raw_id
-            };
-            let hex: String = uuid_part.chars().filter(|c| *c != '-').collect();
-            if hex.len() > 8 {
-                hex[hex.len() - 8..].to_string()
-            } else {
-                hex
-            }
-        }
+        "codex" => crate::discovery::codex::truncate_codex_id(raw_id),
         "grok" => raw_id.to_string(),
         _ => raw_id.chars().take(8).collect(),
     }
 }
 
 fn try_enrich(session_id: &str, engine: &str, home: &Path) -> Option<Enrichment> {
-    let conn = db::open_db_readonly().ok()?;
+    let conn = db::open_existing_db_strict().ok()?;
     let db_id = to_db_id(session_id, engine);
     let session = db::queries::get_session(&conn, &db_id).ok()??;
+    if session.engine != engine
+        || (engine == "codex"
+            && session_id.len() == 36
+            && crate::discovery::codex::rollout_uuid(Path::new(&session.jsonl_path))
+                != Some(session_id))
+    {
+        return None;
+    }
 
     // Compute transcript path (uses short DB ID, not raw filename stem)
     let (transcript_path, transcript_exists) =
@@ -355,8 +371,7 @@ fn find_matching_jsonl(
 }
 
 fn file_contains_salt(path: &Path, salt: &str) -> Result<bool, GaalError> {
-    let file = File::open(path).map_err(GaalError::from)?;
-    let mut reader = BufReader::with_capacity(1024 * 1024, file);
+    let mut reader = crate::source::open_jsonl(path)?;
     let mut line = String::new();
 
     loop {
@@ -365,7 +380,24 @@ fn file_contains_salt(path: &Path, salt: &str) -> Result<bool, GaalError> {
         if bytes_read == 0 {
             return Ok(false);
         }
-        if line_contains_salt_output(&line, salt) {
+        if let Some(thread) = crate::discovery::codex::rollout_uuid(path) {
+            if !line.contains(salt) {
+                continue;
+            }
+            let Ok(record) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if record
+                .pointer("/payload/thread_id")
+                .and_then(Value::as_str)
+                .is_some_and(|owner| owner != thread)
+            {
+                continue;
+            }
+            if codex_salt_match(&record, salt) {
+                return Ok(true);
+            }
+        } else if line_contains_salt_output(&line, salt) {
             return Ok(true);
         }
     }
@@ -413,6 +445,14 @@ fn codex_salt_match(value: &Value, salt: &str) -> bool {
         None => return false,
     };
 
+    if value["type"] == "event_msg"
+        && payload["type"] == "item_completed"
+        && payload["item"]["type"] == "CommandExecution"
+    {
+        return payload["item"]["aggregated_output"]
+            .as_str()
+            .is_some_and(|output| output.trim() == salt);
+    }
     payload.get("type").and_then(Value::as_str) == Some("exec_command_end")
         && payload
             .get("aggregated_output")
@@ -538,7 +578,11 @@ fn is_jsonl(path: &Path) -> bool {
 impl SaltRootKind {
     fn allows_file(self, path: &Path) -> bool {
         match self {
-            Self::AnyJsonl => is_jsonl(path),
+            Self::AnyJsonl | Self::CodexPlain => is_jsonl(path),
+            Self::CodexCompressed => {
+                crate::source::is_compressed(path)
+                    && crate::discovery::codex::rollout_uuid(path).is_some()
+            }
             Self::AgyBrainTranscripts => is_agy_brain_transcript(path),
             Self::GrokVisibleSources => is_grok_visible_source(path),
         }
@@ -581,6 +625,11 @@ fn is_agy_brain_transcript(path: &Path) -> bool {
 }
 
 fn infer_session_id(path: &Path, engine: &str) -> Result<String, GaalError> {
+    if engine == "codex" {
+        if let Some(native) = crate::discovery::codex::rollout_uuid(path) {
+            return Ok(native.to_string());
+        }
+    }
     if engine == "agy" {
         if let Some(session_id) = parser::extract_agy_session_id(path) {
             return Ok(session_id);

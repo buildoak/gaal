@@ -38,6 +38,32 @@ CREATE TABLE IF NOT EXISTS facts (
     success INTEGER
 );
 
+-- A turn can exist without a visible user prompt or shell command.
+CREATE TABLE IF NOT EXISTS codex_turns (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL,
+    ts TEXT,
+    model TEXT,
+    effort TEXT,
+    PRIMARY KEY (session_id, turn_id)
+);
+
+-- Optional Codex-native evidence. Keep the existing facts table layout compatible
+-- with older indexes. A command and its derived git/error facts share one owner.
+CREATE TABLE IF NOT EXISTS command_executions (
+    fact_id INTEGER PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL,
+    execution_id TEXT NOT NULL,
+    turn_id TEXT,
+    model TEXT,
+    effort TEXT,
+    cwd TEXT,
+    status TEXT NOT NULL,
+    duration_ms INTEGER,
+    UNIQUE(session_id, thread_id, execution_id)
+);
+
 CREATE TABLE IF NOT EXISTS handoffs (
     session_id TEXT PRIMARY KEY REFERENCES sessions(id),
     headline TEXT,
@@ -48,6 +74,12 @@ CREATE TABLE IF NOT EXISTS handoffs (
     generated_at TEXT,
     generated_by TEXT,
     content_path TEXT
+);
+
+CREATE TABLE IF NOT EXISTS handoff_coverage (
+    session_id TEXT PRIMARY KEY REFERENCES handoffs(session_id) ON DELETE CASCADE,
+    generated_at TEXT NOT NULL,
+    snapshot TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS session_tags (

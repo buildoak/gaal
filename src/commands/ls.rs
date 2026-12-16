@@ -23,6 +23,12 @@ pub struct LsArgs {
     /// Filter by engine name.
     #[arg(long, value_enum)]
     pub engine: Option<LsEngine>,
+    /// Match an indexed Codex turn by model.
+    #[arg(long)]
+    pub turn_model: Option<String>,
+    /// Match an indexed Codex turn by effort.
+    #[arg(long)]
+    pub effort: Option<String>,
     /// Filter by session type.
     #[arg(long)]
     pub session_type: Option<String>,
@@ -53,7 +59,7 @@ pub struct LsArgs {
     /// Render human-readable output.
     #[arg(short = 'H', action = ArgAction::SetTrue)]
     pub human_readable: bool,
-    /// Show all sessions including noise (0 tool calls and <30s duration).
+    /// Show all sessions including noise (under 30s, no tool calls or Codex commands).
     #[arg(long, action = ArgAction::SetTrue)]
     pub all: bool,
     /// Include subagent sessions. Deprecated; sessions are included by default.
@@ -163,57 +169,47 @@ pub fn run(args: LsArgs) -> Result<(), GaalError> {
         return Ok(());
     }
 
-    let mut rows = queries::list_sessions(&conn, &filter)?;
-    rows = filter_rows_by_all_tags(&conn, rows, &args.tag)?;
-
-    let now = Utc::now();
-
-    let mut summaries = Vec::with_capacity(rows.len());
-    for row in rows {
-        summaries.push(build_summary(&conn, row, now)?);
-    }
-    if summaries.is_empty() {
+    let rows = queries::list_sessions(&conn, &filter)?;
+    let mut rows = filter_rows_by_all_tags(&conn, rows, &args.tag)?;
+    if rows.is_empty() {
         return Err(no_sessions_error(&conn)?);
     }
-
-    // Apply noise filter: hide sessions with 0 tool calls and <30s duration.
-    // We overfetch in build_filter (3x limit) then truncate here to the
-    // user-requested limit so the noise filter doesn't eat into results.
-    let requested_limit = args.limit.max(1) as usize;
-    let total_unfiltered = count_sessions(&conn, &filter)? as usize;
-    let (summaries, is_filtered) = if args.all {
-        let mut s = summaries;
-        s.truncate(requested_limit);
-        (s, false)
+    let total = if args.tag.len() > 1 {
+        rows.len()
     } else {
-        let before_len = summaries.len();
-        let mut filtered: Vec<SessionSummary> = summaries
-            .into_iter()
-            .filter(|s| !(s.tools_used == 0 && s.duration_secs < 30))
-            .collect();
-        let did_filter = filtered.len() != before_len || total_unfiltered != filtered.len();
-        filtered.truncate(requested_limit);
-        (filtered, did_filter)
+        count_sessions(&conn, &filter)? as usize
     };
-
-    if summaries.is_empty() {
-        return Err(no_sessions_error(&conn)?);
-    }
-
+    let total_unfiltered = if filter.hide_noise {
+        let mut all = filter.clone();
+        all.hide_noise = false;
+        if args.tag.len() > 1 {
+            filter_rows_by_all_tags(&conn, queries::list_sessions(&conn, &all)?, &args.tag)?.len()
+        } else {
+            count_sessions(&conn, &all)? as usize
+        }
+    } else {
+        total
+    };
+    let is_filtered = total_unfiltered > total;
+    rows.truncate(args.limit.max(1) as usize);
+    let now = Utc::now();
+    let summaries = rows
+        .into_iter()
+        .map(|row| build_summary(&conn, row, now))
+        .collect::<Result<Vec<_>, _>>()?;
     let shown = summaries.len();
-    let total = shown; // total reflects filtered count
 
     if args.human_readable {
         output::print_output(&summaries, OutputFormat::Human).map_err(GaalError::from)?;
         if is_filtered {
             eprintln!(
-                "(filtered: hiding sessions with 0 tool calls and <30s duration. Use --all to show everything)"
+                "(filtered: hiding sessions under 30s with no tool calls or Codex commands. Use --all to show everything)"
             );
         }
-        if shown < total_unfiltered {
+        if shown < total {
             eprintln!(
                 "Showing {} of {} sessions \u{2014} use --limit N for more",
-                shown, total_unfiltered
+                shown, total
             );
         }
     } else {
@@ -222,7 +218,7 @@ pub fn run(args: LsArgs) -> Result<(), GaalError> {
         let envelope = LsEnvelope {
             query_window,
             filter: if is_filtered {
-                Some("hiding sessions with 0 tool calls and <30s duration".to_string())
+                Some("hiding sessions under 30s with no tool calls or Codex commands".to_string())
             } else {
                 None
             },
@@ -238,10 +234,10 @@ pub fn run(args: LsArgs) -> Result<(), GaalError> {
         output::json::print_json(&envelope).map_err(GaalError::from)?;
 
         // Note goes to stderr, not stdout
-        if shown < total_unfiltered {
+        if shown < total {
             eprintln!(
                 "Showing {} of {} sessions — use --limit N for more",
-                shown, total_unfiltered
+                shown, total
             );
         }
     }
@@ -334,19 +330,20 @@ fn build_filter(args: &LsArgs) -> Result<ListFilter, GaalError> {
         .as_deref()
         .map(|raw| parse_time_bound(raw, true))
         .transpose()?;
-    // Overfetch when noise filter is active (not --all) so that post-filter
-    // doesn't eat into the requested limit. 3x heuristic covers typical
-    // noise ratios without fetching the entire DB.
-    let raw_limit = args.limit.max(1);
-    let limit = if args.all {
-        Some(raw_limit)
+    // Multi-tag intersection runs before truncation. The usual single-tag
+    // query, effort/model and noise filters all run in SQLite before LIMIT.
+    let limit = Some(if args.tag.len() > 1 {
+        i64::MAX
     } else {
-        Some(raw_limit.saturating_mul(3).max(30))
-    };
+        args.limit.max(1)
+    });
     let tag = args.tag.first().cloned();
 
     Ok(ListFilter {
         engine: args.engine.map(|engine| engine.as_str().to_string()),
+        turn_model: args.turn_model.clone(),
+        effort: args.effort.clone(),
+        hide_noise: !args.all && !args.aggregate,
         since,
         before,
         cwd: args.cwd.clone(),
@@ -944,6 +941,8 @@ mod tests {
     fn build_filter_includes_subagents_by_default() {
         let args = LsArgs {
             engine: None,
+            turn_model: None,
+            effort: None,
             session_type: None,
             since: None,
             before: None,
@@ -967,6 +966,8 @@ mod tests {
     fn build_filter_excludes_subagents_when_requested() {
         let args = LsArgs {
             engine: None,
+            turn_model: None,
+            effort: None,
             session_type: None,
             subagent_type: None,
             since: None,
@@ -990,6 +991,8 @@ mod tests {
     fn build_filter_passes_session_type() {
         let args = LsArgs {
             engine: None,
+            turn_model: None,
+            effort: None,
             session_type: Some("coordinator".to_string()),
             subagent_type: None,
             since: None,
