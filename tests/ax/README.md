@@ -1,48 +1,54 @@
-# AX Test Harness
+# Gaal agent experience tests
 
-Agent Experience (AX) quality assessment for gaal. Three layers that measure how well gaal teaches agents to use it correctly.
+These tests check how agents learn Gaal from public documentation and CLI feedback. Run the commands below from `tests/ax`. The optional harness uses Bash and Python 3.11+ with the standard library, including `tomllib`. Set `AX_PYTHON` to an interpreter path to override `python3`. Gaal itself has no new runtime dependency.
 
-## Quick Start
+## Offline checks
 
 ```bash
-# Layer 1 only — free, no API calls
-./run-ax.sh --layer 1 --skip-judge
-
-# Full dry run — shows what would be dispatched
 ./run-ax.sh --dry-run
+./run-ax.sh --dry-run --layer 2 --task command-attribution --agents 1
+"${AX_PYTHON:-python3}" -I -B test_runner.py -v
+```
 
-# Full run — costs API tokens via agent-mux
+A dry run reads the scenarios and previews the dispatch settings. It calls neither Gaal nor Agent Mux and leaves outputs untouched, even in a fresh checkout. The regression tests use temporary homes and synthetic executables.
+
+## Local Gaal check
+
+Put the Gaal build under test on `PATH`. Use a disposable fixture profile with its own `HOME`, `CODEX_HOME` and `GAAL_HOME`. The error manifest includes tag and reindex attempts for deliberately missing IDs. Keep the profile separate from personal history and credentials.
+
+```bash
+./run-ax.sh --layer 1 --skip-judge
+./layer1-errors/generate-errors.sh --pretty
+```
+
+Layer 1 collects 42 local cases. Its exit-code checks assume recent visible sessions, two IDs beginning with `a`, a substantive handoff for recent fallback and no sessions in the January 2020 test window. A session with no tools or commands must last at least 30 seconds to appear in default `ls`. Exit mismatches are shown on stderr and counted in `meta.fail` so the judge can inspect them. Check this count before interpreting a run. `--skip-dispatch` skips all model calls.
+
+## Codex evaluations
+
+**Model calls can incur cost and send fixture data to the configured provider.** Use a sanitized dataset. The complete run requests 47 dispatches. Check the available model and effort with `agent-mux config engines --json`. Use a current Agent Mux supporting `--codex-leaf`, and Codex CLI 0.177.3 or newer.
+
+```bash
+# One live task, one worker
+./run-ax.sh --layer 2 --task command-attribution --agents 1
+
+# All three layers, including both judges
 ./run-ax.sh
 ```
 
-## Architecture
+| Setting | Default |
+| --- | --- |
+| `AX_MODEL` | `gpt-6-luna` |
+| `AX_EFFORT` | `high` for tasks |
+| `AX_JUDGE_MODEL` | Value of `AX_MODEL` |
+| `AX_JUDGE_EFFORT` | `xhigh` for both judges |
 
-### Layer 1: Error Quality Audit (`layer1-errors/`)
+Each synchronous Codex worker runs in read-only mode with native agent tools disabled. One temporary context file bundles the public references and any input reports. The harness checks the process exit, terminal status, dispatch ID and response. Typed failures, timeouts, partial or truncated results and malformed report payloads stop the run. Existing output files for the failed stage may belong to an earlier run.
 
-Triggers every known gaal error path and evaluates message quality.
+1. **Error quality** uses one judge to score each recorded case as `TEACHES`, `HINTS` or `CRYPTIC`. The rubric lives in `layer1-errors/judge-prompt.md`.
+2. **First attempts** use three workers for each of 15 tasks. `--agents` and `--task` narrow the run. The worker sees the public skill and docs overview. Requests that would modify state use a preview or a proposed command. `first_command_matches` compares the first observed direct Gaal command to the scenario pattern. It is a heuristic and stays null when command evidence is unavailable. A completed dispatch alone does not prove success.
+3. **Trace analysis** uses one judge to compare convergence, variance, recovery, missing commands and cost. It returns structured analysis and Markdown together. The local harness writes both reports. `--skip-judge` only skips the Layer 1 judge.
 
-- **`error-manifest.toml`** — Declarative list of error-triggering commands. Source of truth. Add entries here when adding new commands or flags to gaal.
-- **`generate-errors.sh`** — Runs every command from the manifest, captures stdout/stderr/exit code, outputs `errors.json`.
-- **`judge-errors.sh`** — Dispatches errors.json to a Codex gpt-5.4 xhigh worker that rates each error: TEACHES / HINTS / CRYPTIC.
-
-**Cost:** `generate-errors.sh` is free (runs gaal locally). `judge-errors.sh` costs one Codex dispatch.
-
-### Layer 2: First-Attempt Agent Tasks (`layer2-tasks/`)
-
-Tests whether agents can accomplish real gaal tasks on their first attempt with only SKILL.md and docs/.
-
-- **`tasks.toml`** — Declarative task definitions with prompts, expected command patterns, and agent count per task.
-- **`run-tasks.sh`** — Dispatches agents via agent-mux, collects responses and session metadata.
-
-**Cost:** 3 agents x 13 tasks = 39 Codex dispatches (configurable via `--agents`).
-
-### Layer 3: Trace Analysis (`layer3-analysis/`)
-
-Synthesizes findings from Layers 1 and 2 into actionable insights.
-
-- **`analyze-traces.sh`** — Dispatches a single Codex gpt-5.4 xhigh worker to analyze convergence, variance, error recovery, implicit API, and cost efficiency.
-
-**Cost:** One Codex dispatch.
+The task runner takes the worker ID from `metadata.session_id` or the persisted top-level `session_id`. It calls `gaal inspect ID --tokens` when available. Check `session_lookup` if the worker has yet to reach the index. The harness never backfills the index to find a worker.
 
 ## Adding New Tests
 
@@ -58,7 +64,7 @@ expected_exit = 11
 description = "What this tests"
 ```
 
-Then run `./run-ax.sh --layer 1 --skip-judge` to verify the exit code matches.
+Run `./run-ax.sh --layer 1 --skip-judge` and check `meta.fail` in `errors.json`. Commands use argument parsing without shell evaluation.
 
 ### New agent task
 
@@ -88,20 +94,6 @@ paths from the machine that ran the harness. Keep reusable scenarios in
 | `layer3-analysis/analysis.json` | 3 | Structured analysis (convergence, variance, recovery, cost) |
 | `layer3-analysis/analysis.md` | 3 | Human-readable AX quality report |
 
-## Exit Codes Reference
+## Exit codes
 
-| Code | Meaning | Test Coverage |
-|------|---------|---------------|
-| 0 | Success | salt, tag ls, index status, recall (no args), transcript (no args) |
-| 1 | No results | ls empty window, search miss, who miss, recall miss |
-| 2 | Ambiguous ID | inspect/transcript with 1-char prefix |
-| 3 | Not found | inspect/transcript/tag/reindex/handoff/find-salt with bad ID |
-| 10 | Missing index | Not tested (requires deleting the index) |
-| 11 | Parse error | who (no verb, bad verb), search (empty), find-salt (no arg), tag (no args), ls (bad --since), inspect (no selector) |
-
-## Dependencies
-
-- `gaal` binary on PATH (built with `cargo build --release`)
-- `agent-mux` binary on PATH
-- `jq` for JSON processing
-- Indexed sessions (`gaal index backfill`)
+The manifest covers success (0), empty results (1), ambiguous IDs (2), missing IDs (3) and parse errors (11). For missing-index checks (10), use a separate empty fixture home.

@@ -1,6 +1,6 @@
 # tasks.toml — Declarative first-attempt agent task definitions
 #
-# Each task gives an agent ONLY skill/SKILL.md and DOCS.md as context,
+# Each task gives an agent ONLY skill/SKILL.md and docs/README.md as context,
 # then asks it to accomplish a gaal-related goal. We measure whether
 # the agent can figure out the right command on the first attempt.
 #
@@ -43,15 +43,15 @@ category = "transcript"
 
 [[tasks]]
 name = "activity-slice"
-prompt = "Show recent indexed activity from the last day as a transcript-shaped activity slice."
+prompt = "Show recent indexed activity from the last day as a transcript-shaped activity slice on stdout."
 expected_command_pattern = "gaal activity.*--since 1d"
 agents_per_task = 3
 category = "activity"
 
 [[tasks]]
 name = "handoff-creation"
-prompt = "Generate a handoff document for the most recent session so I can continue the work later."
-expected_command_pattern = "gaal create-handoff (latest|[a-f0-9]+)"
+prompt = "Preview a handoff for the most recent session without creating a document or starting a model."
+expected_command_pattern = "gaal create-handoff (latest|[a-f0-9]+).*--dry-run"
 agents_per_task = 3
 category = "handoff"
 
@@ -71,7 +71,7 @@ category = "error-recovery"
 
 [[tasks]]
 name = "tag-and-filter"
-prompt = "Tag the most recent session with 'experiment' and then list all sessions that have that tag."
+prompt = "Show the commands to tag the most recent session with 'experiment' and list matching sessions. Do not change any tags."
 expected_command_pattern = "gaal tag.*experiment.*gaal (ls|inspect).*--tag.*experiment"
 agents_per_task = 3
 category = "tag-management"
@@ -103,3 +103,10 @@ prompt = "I want to see all the subagents that ran inside a coordinator session.
 expected_command_pattern = "gaal inspect.*(-F|--full|--include-empty)"
 agents_per_task = 3
 category = "drill-down"
+
+[[tasks]]
+name = "command-attribution"
+prompt = "Which sessions invoked cargo as a program in the last seven days? Exclude commands that only mention cargo in their arguments. Show your first command and your evidence."
+expected_command_pattern = "^gaal who ran( --[^ ]+( [^ ]+)?)* cargo( --.*)?$"
+agents_per_task = 3
+category = "attribution"

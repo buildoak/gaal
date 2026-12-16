@@ -9,7 +9,7 @@
 #   1  = no results
 #   2  = ambiguous ID
 #   3  = not found
-#   10 = missing index (not testable without deleting index)
+#   10 = missing index (use a separate empty fixture home)
 #   11 = parse error
 
 # ─── Exit code 3: Not Found ───────────────────────────────────────────────────
@@ -195,10 +195,16 @@ expected_exit = 1
 description = "who query that matches no sessions"
 
 [[errors]]
-name = "recall-fuzzy-match"
+name = "recall-recent-fallback"
 command = "gaal recall 'xyzzy_nonexistent_impossible_term_999'"
 expected_exit = 0
-description = "Recall with gibberish still fuzzy-matches — returns low-score results (exit 0)"
+description = "A topic miss can suggest recent substantive handoffs, labeled recent_fallback"
+
+[[errors]]
+name = "recall-strict-miss"
+command = "gaal recall 'xyzzy_nonexistent_impossible_term_999' --strict"
+expected_exit = 1
+description = "Strict recall reports a topic miss without offering unrelated handoffs"
 
 [[errors]]
 name = "recall-id-not-found"
@@ -255,3 +261,15 @@ name = "ls-default"
 command = "gaal ls --limit 1"
 expected_exit = 0
 description = "ls with minimal output — baseline control"
+
+[[errors]]
+name = "who-ran-arguments"
+command = "gaal who ran 'cargo test'"
+expected_exit = 11
+description = "Guide the caller to program names or command-field search"
+
+[[errors]]
+name = "search-zero-limit"
+command = "gaal search example --limit 0"
+expected_exit = 11
+description = "Reject a zero result limit"
