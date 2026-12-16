@@ -1417,6 +1417,15 @@ pub fn count_sessions(conn: &Connection, filter: &ListFilter) -> Result<i64, Gaa
     Ok(count)
 }
 
+// List headings group unknown turn numbers with zero. The transcript
+// preserves SQLite's NULL-first ordering. Keep the two orders distinct.
+pub(crate) const LIST_FIRST_PROMPT: &str = "SELECT detail FROM facts
+     WHERE session_id = ?1 AND fact_type = 'user_prompt'
+     ORDER BY COALESCE(turn_number, 0), ts, id LIMIT 1";
+pub(crate) const CHILD_FIRST_PROMPT: &str = "SELECT detail FROM facts
+     WHERE session_id = ?1 AND fact_type = 'user_prompt'
+     ORDER BY turn_number, ts LIMIT 1";
+
 /// Get facts for a session, optionally filtered by fact type.
 pub fn get_facts(
     conn: &Connection,
@@ -2249,6 +2258,52 @@ pub fn set_meta(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<(
         },
     )?;
     Ok(())
+}
+
+#[test]
+fn first_prompt_lookups_ignore_unrelated_sessions() {
+    use rusqlite::StatementStatus;
+
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    db.execute_batch(
+        "INSERT INTO sessions (id,engine,started_at,jsonl_path)
+         VALUES ('child','codex','a','a'),('other','codex','b','b');
+         INSERT INTO facts (session_id,ts,turn_number,fact_type,detail)
+         VALUES ('child','a',0,'assistant_reply','ignore'),
+                ('child','c',NULL,'user_prompt','unknown'),
+                ('child','b',0,'user_prompt','zero'),
+                ('child','a',1,'user_prompt','later');",
+    )
+    .unwrap();
+    let check = |sql: &str, expected: &str| {
+        let mut stmt = db.prepare(sql).unwrap();
+        let text = stmt
+            .query_row(["child"], |row| row.get::<_, String>(0))
+            .unwrap();
+        assert_eq!(text, expected);
+        stmt.get_status(StatementStatus::VmStep)
+    };
+    let before = [
+        check(LIST_FIRST_PROMPT, "zero"),
+        check(CHILD_FIRST_PROMPT, "unknown"),
+    ];
+    db.execute_batch(
+        "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<4096)
+         INSERT INTO facts (session_id,ts,turn_number,fact_type,detail)
+         SELECT 'other','a',i,'user_prompt','unrelated' FROM seq;",
+    )
+    .unwrap();
+    let after = [
+        check(LIST_FIRST_PROMPT, "zero"),
+        check(CHILD_FIRST_PROMPT, "unknown"),
+    ];
+    // Check actual work, independent of the machine's speed or SQLite's
+    // wording of EXPLAIN QUERY PLAN. Allow small planner differences.
+    assert!(
+        after.iter().zip(before).all(|(a, b)| *a <= b + 32),
+        "before {before:?}, after {after:?}"
+    );
 }
 
 #[cfg(test)]

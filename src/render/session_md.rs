@@ -1555,11 +1555,8 @@ fn load_subagent_deltas_from_db_window(
 /// Returns a truncated version suitable for the Task column in transcripts.
 fn load_first_user_prompt(conn: &Connection, session_id: &str) -> Option<String> {
     conn.query_row(
-        "SELECT detail FROM facts
-         WHERE session_id = :sid AND fact_type = 'user_prompt'
-         ORDER BY turn_number ASC, ts ASC
-         LIMIT 1",
-        named_params! { ":sid": session_id },
+        crate::db::queries::CHILD_FIRST_PROMPT,
+        [session_id],
         |row| row.get::<_, Option<String>>(0),
     )
     .ok()?
