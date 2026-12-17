@@ -17,7 +17,9 @@ use crate::output::json::print_json;
 use crate::render::session_md::{render_session_activity_markdown_with_db, TimeWindow};
 
 mod events;
+mod inventory;
 pub use events::run as run_events;
+pub use inventory::run as run_inventory;
 
 #[derive(Debug, Clone)]
 pub struct ActivityArgs {

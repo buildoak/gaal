@@ -284,6 +284,14 @@ uses the result to continue the job.
    gaal activity --since 2026-06-01
    ```
 
+   Use `--inventory` with explicit RFC3339 bounds to list every overlapping
+   indexed Codex candidate as JSON, including subagents and sessions carried
+   in from earlier days.
+
+   ```bash
+   gaal activity --inventory --since 2026-06-01T00:00:00Z --before 2026-06-02T00:00:00Z
+   ```
+
    For exact conversation events from one indexed Codex session, pass
    `--events` and both timezone-aware bounds. The JSON contains full user and
    assistant text timestamped within the requested half-open window.
@@ -483,6 +491,9 @@ You do not need handoffs for the core workflow. `ls`, `inspect`, `transcript`,
 work without installing [agent-mux](https://github.com/buildoak/agent-mux) or
 calling any LLM backend.
 
+Set `enabled = false` under `[handoff]` in `~/.gaal/config.toml` to pause new
+handoff extraction on this install while keeping indexing and recall available.
+
 For one known session:
 
 ```bash
@@ -636,7 +647,7 @@ Run `gaal --help` and `gaal <command> --help` for the full current contract.
 | `gaal ls` | Fleet view across indexed sessions. |
 | `gaal inspect <id>` | Structured detail for one session, or batch mode with `--ids`. |
 | `gaal transcript <id>` | Render or locate markdown transcript output. Use `--stdout` to print the markdown. |
-| `gaal activity` | Create source-backed historical activity slices. Use `--stdout` to print Markdown or `--events` for exact conversation JSON from one Codex session. |
+| `gaal activity` | Create source-backed historical activity slices. Use `--inventory` to list indexed Codex candidates, `--events` for exact conversation JSON, or `--stdout` to print Markdown. |
 | `gaal who <verb> <target>` | Attribution query for `read`, `wrote`, `ran`, `touched`, `changed`, or `deleted`. |
 | `gaal search <query>` | Full-text search over indexed facts. |
 | `gaal recall <query>` | Search generated local handoffs. Use `--id <id>` for direct handoff lookup. |

@@ -9,9 +9,8 @@ use crate::commands::inspect::resolve_one;
 use crate::db::{open_db_readonly, queries::codex_thread_id};
 use crate::error::GaalError;
 use crate::output::json::print_json;
-use crate::parser::{
-    codex::{parse_conversation_snapshot, parse_conversation_time},
-    ContentBlock, EventKind, SessionEvent,
+use crate::parser::codex::{
+    parse_conversation_snapshot, parse_conversation_time, ConversationMessage,
 };
 use crate::source::{current_path, is_compressed, jsonl_reader};
 
@@ -23,20 +22,14 @@ struct ActivityEvents {
     engine: &'static str,
     source_path: PathBuf,
     query_window: QueryWindow,
-    events: Vec<Message>,
-}
-
-#[derive(Serialize)]
-struct Message {
-    ts: String,
-    role: &'static str,
-    text: String,
+    events: Vec<ConversationMessage>,
 }
 
 pub fn run(
     session: Option<String>,
     since: String,
     before: Option<String>,
+    include_tasks: bool,
 ) -> Result<(), GaalError> {
     let Some(id) = session.as_deref().filter(|id| *id != "latest") else {
         return Err(GaalError::ParseError(
@@ -79,26 +72,18 @@ pub fn run(
     let indexed_size = (!is_compressed(indexed_path))
         .then(|| u64::try_from(session.last_indexed_offset).ok())
         .flatten();
-    let parsed = read_source(&source_path, &thread_id, indexed_size)?;
+    let parsed = read_source(&source_path, &thread_id, indexed_size, include_tasks)?;
     if std::path::absolute(current_path("codex", &session.jsonl_path))? != source_path {
         return Err(changed_source());
     }
 
     let mut events = Vec::new();
-    for event in parsed {
-        let (role, content) = match event.kind {
-            EventKind::UserMessage { content } => ("user", content),
-            EventKind::AssistantMessage { content, .. } => ("assistant", content),
-            _ => continue,
-        };
-        let ts = event.timestamp.unwrap_or_default();
-        let instant = parse_conversation_time(&ts).ok_or_else(|| {
+    for message in parsed {
+        let instant = parse_conversation_time(&message.ts).ok_or_else(|| {
             GaalError::ParseError("missing or invalid Codex message timestamp".to_string())
         })?;
         if since_time <= instant && instant < before_time {
-            if let Some(ContentBlock::Text(text)) = content.into_iter().next() {
-                events.push(Message { ts, role, text });
-            }
+            events.push(message);
         }
     }
 
@@ -132,7 +117,8 @@ fn read_source(
     path: &Path,
     thread: &str,
     indexed_size: Option<u64>,
-) -> Result<Vec<SessionEvent>, GaalError> {
+    include_tasks: bool,
+) -> Result<Vec<ConversationMessage>, GaalError> {
     let initial = fs::metadata(path)?;
     if !initial.is_file() {
         return Err(GaalError::ParseError(
@@ -151,7 +137,7 @@ fn read_source(
     let mut bounded = (&file).take(initial.len());
     let parsed = jsonl_reader(&mut bounded, path)
         .map_err(anyhow::Error::from)
-        .and_then(|reader| parse_conversation_snapshot(reader, path, thread));
+        .and_then(|reader| parse_conversation_snapshot(reader, path, thread, include_tasks));
     let current = fs::metadata(path).map_err(|_| changed_source())?;
     if !same_source(&initial, &file.metadata()?)? || !same_source(&initial, &current)? {
         return Err(changed_source());

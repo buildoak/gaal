@@ -15,6 +15,8 @@ default_model = "gpt-6-luna"
 timeout_secs = 120
 
 [handoff]
+# Set to false to pause handoff generation and previews.
+enabled = true
 # Path to extraction prompt (relative to ~/.gaal/)
 prompt = "prompts/handoff.md"
 # Output format identifier

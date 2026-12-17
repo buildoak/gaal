@@ -136,9 +136,9 @@ enum Commands {
         stdout: bool,
     },
 
-    /// Render source-backed transcript slices across a time window.
+    /// Render transcript slices or list indexed Codex candidates for a time window.
     #[command(
-        after_long_help = "Examples:\n  gaal activity --since 1d\n  gaal activity --since 2026-05-25 --before 2026-05-26 --stdout\n  gaal activity --session 9ad81c91 --since 2026-05-25 --before 2026-05-26\n  gaal activity --engine codex --since 7d\n  gaal activity --session 9ad81c91 --since 2026-05-25T00:00:00Z --before 2026-05-26T00:00:00Z --events"
+        after_long_help = "Examples:\n  gaal activity --since 1d\n  gaal activity --since 2026-05-25 --before 2026-05-26 --stdout\n  gaal activity --session 9ad81c91 --since 2026-05-25 --before 2026-05-26\n  gaal activity --engine codex --since 7d\n  gaal activity --session 9ad81c91 --since 2026-05-25T00:00:00Z --before 2026-05-26T00:00:00Z --events\n  gaal activity --inventory --since 2026-05-25T00:00:00Z --before 2026-05-26T00:00:00Z"
     )]
     Activity {
         /// Lower bound: duration/date/RFC3339. Default: 1d.
@@ -172,6 +172,16 @@ enum Commands {
             conflicts_with_all = ["engine", "cwd", "skip_subagents", "force", "stdout", "limit", "human"]
         )]
         events: bool,
+        /// Include delegated Codex prompts in --events output as role task.
+        #[arg(long, requires = "events")]
+        include_tasks: bool,
+        /// List every indexed Codex candidate overlapping two explicit RFC3339 bounds as JSON.
+        #[arg(
+            long,
+            requires_all = ["since", "before"],
+            conflicts_with_all = ["events", "session", "engine", "cwd", "skip_subagents", "force", "stdout", "limit", "human"]
+        )]
+        inventory: bool,
         /// Max DB candidates to render.
         #[arg(long, default_value_t = 250)]
         limit: usize,
@@ -587,15 +597,30 @@ fn run(cli: Cli) -> Result<(), GaalError> {
             force,
             stdout,
             events,
+            include_tasks,
+            inventory,
             limit,
         } => {
+            if include_tasks && !events {
+                return Err(GaalError::ParseError(
+                    "activity --include-tasks requires --events".to_string(),
+                ));
+            }
+            if inventory {
+                if human {
+                    return Err(GaalError::ParseError(
+                        "activity --inventory conflicts with --human".to_string(),
+                    ));
+                }
+                return gaal::commands::activity::run_inventory(since, before);
+            }
             if events {
                 if human {
                     return Err(GaalError::ParseError(
                         "activity --events conflicts with --human".to_string(),
                     ));
                 }
-                return gaal::commands::activity::run_events(session, since, before);
+                return gaal::commands::activity::run_events(session, since, before, include_tasks);
             }
             let args = gaal::commands::activity::ActivityArgs {
                 since,

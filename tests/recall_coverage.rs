@@ -155,6 +155,60 @@ fn parse(output: Output) -> Value {
 }
 
 #[test]
+fn disabling_handoffs_blocks_every_create_mode_before_side_effects() {
+    let profile = Profile::new();
+    let gaal_home = profile.root.join("gaal");
+    let config_path = gaal_home.join("config.toml");
+    let default_config = fs::read_to_string(&config_path).unwrap();
+    let disabled_config = format!("{default_config}\n[handoff]\nenabled = false\n");
+    fs::write(&config_path, &disabled_config).unwrap();
+
+    for selection in [
+        vec![ID],
+        vec!["--jsonl", profile.source.to_str().unwrap()],
+        vec!["--this"],
+        vec!["--batch"],
+    ] {
+        for mode in [None, Some("--dry-run")] {
+            let args: Vec<_> = std::iter::once("create-handoff")
+                .chain(selection.iter().copied())
+                .chain(mode)
+                .collect();
+            let output = profile.command("normal", &args);
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(error["ok"], false);
+            assert!(error["error"].as_str().unwrap().contains("enabled = false"));
+            assert_eq!(error["example"], "gaal activity --since 1d -H");
+        }
+    }
+    profile.check_no_worker();
+    assert!(!profile.db.exists());
+    assert!(!gaal_home.join("data").exists());
+
+    profile.json(&["index", "backfill", "--engine", "codex"]);
+    profile.json(&[
+        "activity",
+        "--session",
+        ID,
+        "--since",
+        "2025-04-02T00:00:00Z",
+        "--before",
+        "2025-04-03T00:00:00Z",
+    ]);
+
+    fs::write(&config_path, default_config).unwrap();
+    assert_eq!(profile.generate()["session_id"], ID);
+    let invocations_path = gaal_home.join("invocations");
+    let invocations = fs::read(&invocations_path).unwrap();
+
+    fs::write(&config_path, disabled_config).unwrap();
+    assert_eq!(profile.summary()["coverage"], "current");
+    assert_eq!(fs::read(invocations_path).unwrap(), invocations);
+}
+
+#[test]
 fn strict_queries_never_substitute_and_legacy_read_does_not_migrate() {
     let profile = Profile::new();
     let conn = profile.seed_legacy();

@@ -45,20 +45,26 @@ fn run(scratch: &Scratch, args: &[&str]) -> Output {
 }
 
 fn read_events(scratch: &Scratch, session: &str, since: &str, before: &str) -> Value {
-    serde_json::from_str(&cli(
-        scratch,
-        &[
-            "activity",
-            "--session",
-            session,
-            "--since",
-            since,
-            "--before",
-            before,
-            "--events",
-        ],
-    ))
-    .unwrap()
+    serde_json::from_str(&cli(scratch, &event_args(session, since, before))).unwrap()
+}
+
+fn event_args<'a>(session: &'a str, since: &'a str, before: &'a str) -> Vec<&'a str> {
+    vec![
+        "activity",
+        "--session",
+        session,
+        "--since",
+        since,
+        "--before",
+        before,
+        "--events",
+    ]
+}
+
+fn task_event_args() -> Vec<&'static str> {
+    let mut args = event_args(SHORT, START, END);
+    args.push("--include-tasks");
+    args
 }
 
 fn reject(output: Output, reason: &str) {
@@ -191,6 +197,169 @@ fn events_drop_copied_parent_messages_even_when_their_timestamps_match() {
     );
 }
 
+fn spawned_meta(thread: &str, parent: &str, session: &str, depth: u64) -> Value {
+    json!({
+        "id":thread,
+        "session_id":session,
+        "parent_thread_id":parent,
+        "thread_source":"subagent",
+        "multi_agent_version":"v2",
+        "history_mode":"paginated",
+        "source":{"subagent":{"thread_spawn":{"parent_thread_id":parent,"depth":depth}}}
+    })
+}
+
+fn trigger(enabled: bool) -> Value {
+    record(
+        "inter_agent_communication_metadata",
+        json!({"trigger_turn":enabled}),
+    )
+}
+
+#[test]
+fn events_read_v2_child_turns_without_importing_task_messages() {
+    let (scratch, path) = fixture_with_meta(
+        spawned_meta(ROOT_ID, CHILD_ID, CHILD_ID, 1),
+        &[
+            at(
+                START,
+                record(
+                    "event_msg",
+                    json!({"type":"task_started","turn_id":ROOT_ID}),
+                ),
+            ),
+            at(START, setup()),
+            at(START, message("system", "OMIT_SYSTEM")),
+            at(START, message("developer", "OMIT_DEVELOPER")),
+            at(START, trigger(true)),
+            at(
+                START,
+                task("Message Type: NEW_TASK\nPayload:\nReview the draft."),
+            ),
+            at(START, trigger(false)),
+            at(START, task("OMIT_STATUS")),
+            at(START, task("OMIT_UNPAIRED")),
+            at(START, trigger(true)),
+            at(
+                START,
+                record(
+                    "response_item",
+                    json!({"type":"reasoning","summary":[{"type":"summary_text","text":"OMIT_REASONING"}]}),
+                ),
+            ),
+            at(START, task("OMIT_NOT_ADJACENT")),
+            at(
+                START,
+                record(
+                    "response_item",
+                    json!({"type":"function_call_output","call_id":"x","output":"OMIT_TOOL_OUTPUT"}),
+                ),
+            ),
+            at(START, message("assistant", "  Child response.\n")),
+            at(START, trigger(true)),
+            at(START, task("Review the appendix.")),
+            at(
+                START,
+                message("user", "Message Type: NEW_TASK is printed in my log."),
+            ),
+            at(END, trigger(true)),
+            at(END, task("OMIT_AT_UPPER_BOUND")),
+        ],
+    );
+    let output = read_events(&scratch, ROOT_ID, START, END);
+    assert_eq!(output["thread_id"], ROOT_ID);
+    assert_eq!(
+        output["events"],
+        json!([
+            {"ts":START,"role":"assistant","text":"  Child response.\n"},
+            {"ts":START,"role":"user","text":"Message Type: NEW_TASK is printed in my log."}
+        ])
+    );
+
+    let args = task_event_args();
+    let opted_in: Value = serde_json::from_str(&cli(&scratch, &args)).unwrap();
+    assert_eq!(
+        opted_in["events"],
+        json!([
+            {"ts":START,"role":"task","text":"Message Type: NEW_TASK\nPayload:\nReview the draft."},
+            {"ts":START,"role":"assistant","text":"  Child response.\n"},
+            {"ts":START,"role":"task","text":"Review the appendix."},
+            {"ts":START,"role":"user","text":"Message Type: NEW_TASK is printed in my log."}
+        ])
+    );
+
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    writeln!(file, "{}", at(START, trigger(true))).unwrap();
+    writeln!(file, "{}", task("Task with no source timestamp")).unwrap();
+    let default_after: Value = read_events(&scratch, ROOT_ID, START, END);
+    assert_eq!(output, default_after);
+    reject(
+        run(&scratch, &args),
+        "missing or invalid Codex message timestamp",
+    );
+}
+
+#[test]
+fn events_verify_v2_nested_threads_without_reading_inherited_turns() {
+    let parent = "019e0001-0000-7000-8000-000000000012";
+    let root = "019e0000-0000-7000-8000-000000000013";
+    let other = "019e0000-0000-7000-8000-000000000014";
+    let mut meta = spawned_meta(ROOT_ID, parent, root, 2);
+    meta["forked_from_id"] = json!(parent);
+    meta["subagent_history_start_ordinal"] = json!(9);
+    let mut inherited = spawned_meta(parent, root, root, 1);
+    inherited["forked_from_id"] = json!(root);
+    inherited["subagent_history_start_ordinal"] = json!(3);
+    let (scratch, path) = fixture_with_meta(
+        meta,
+        &[
+            at(START, record("session_meta", inherited)),
+            at(
+                START,
+                record("session_meta", json!({"id":root,"session_id":root})),
+            ),
+            at(
+                START,
+                record("event_msg", json!({"type":"task_started","turn_id":parent})),
+            ),
+            at(START, message("user", "OMIT_COPIED_PROMPT")),
+            at(START, message("assistant", "OMIT_COPIED_REPLY")),
+            at(START, trigger(true)),
+            at(START, task("OMIT_COPIED_TASK")),
+            at(START, trigger(true)),
+            at(START, task("OMIT_TRIGGER_BEFORE_CHILD_SCOPE")),
+            at(START, message("assistant", "Child reply")),
+        ],
+    );
+    let output = read_events(&scratch, SHORT, START, END);
+    assert_eq!(
+        output["events"],
+        json!([{"ts":START,"role":"assistant","text":"Child reply"}])
+    );
+    let opted_in: Value = serde_json::from_str(&cli(&scratch, &task_event_args())).unwrap();
+    assert_eq!(opted_in, output);
+
+    let source = fs::read_to_string(&path).unwrap();
+    let (first, rest) = source.split_once('\n').unwrap();
+    let meta: Value = serde_json::from_str(first).unwrap();
+    let rewrite = |meta: &Value| fs::write(&path, format!("{meta}\n{rest}")).unwrap();
+
+    let mut wrong = meta.clone();
+    wrong["session_id"] = json!(parent);
+    rewrite(&wrong);
+    reject_source(&scratch, "conflicting native Codex thread IDs");
+
+    let mut wrong = meta.clone();
+    wrong["payload"]["parent_thread_id"] = json!(other);
+    rewrite(&wrong);
+    reject_source(&scratch, "conflicting Codex parent thread IDs");
+
+    let mut wrong = meta;
+    wrong["payload"]["session_id"] = json!(other);
+    rewrite(&wrong);
+    reject_source(&scratch, "conflicting Codex root session IDs");
+}
+
 #[test]
 fn events_support_moved_compressed_sources_and_stable_growth() {
     let (scratch, path) = fixture(&[at(START, message("user", "First"))]);
@@ -265,6 +434,22 @@ fn events_tool_only_windows_succeed_and_unsupported_engines_fail() {
 #[test]
 fn events_refuse_invalid_windows_and_incompatible_flags() {
     let scratch = Scratch::new();
+    reject(run(&scratch, &["activity", "--include-tasks"]), "--events");
+    reject(
+        run(
+            &scratch,
+            &[
+                "activity",
+                "--inventory",
+                "--since",
+                START,
+                "--before",
+                END,
+                "--include-tasks",
+            ],
+        ),
+        "--events",
+    );
     reject(
         run(
             &scratch,

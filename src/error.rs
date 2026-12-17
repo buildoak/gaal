@@ -36,6 +36,9 @@ pub enum GaalError {
     /// Invalid configuration or config loading failure.
     #[error("config error: {0}")]
     Config(String),
+    /// Handoff generation is disabled in the selected Gaal profile.
+    #[error("handoff generation is disabled by [handoff] enabled = false")]
+    HandoffDisabled,
     /// Catch-all error variant for propagated anyhow errors.
     #[error(transparent)]
     Other(anyhow::Error),
@@ -51,7 +54,12 @@ impl GaalError {
             Self::NotFound(_) => 3,
             Self::NoIndex | Self::SearchPending => 10,
             Self::ParseError(_) => 11,
-            Self::Io(_) | Self::Db(_) | Self::Internal(_) | Self::Config(_) | Self::Other(_) => 1,
+            Self::Io(_)
+            | Self::Db(_)
+            | Self::Internal(_)
+            | Self::Config(_)
+            | Self::HandoffDisabled
+            | Self::Other(_) => 1,
         }
     }
 
@@ -99,6 +107,11 @@ impl GaalError {
                 format!("Gaal configuration is invalid: {detail}"),
                 command_example(command),
                 "Fix the config value mentioned above, then rerun the command.".to_string(),
+            ),
+            Self::HandoffDisabled => (
+                "Handoff generation is disabled by [handoff] enabled = false.".to_string(),
+                command_example("activity"),
+                "Use `gaal activity` for time-windowed transcripts or `gaal recall` to read existing handoffs.".to_string(),
             ),
             Self::Other(err) => (
                 format!("The command failed: {err}"),
@@ -244,6 +257,11 @@ fn parse_error_message(command: &str, detail: &str) -> (String, String, String) 
             "The transcript command needs a session reference or `latest`.".to_string(),
             "gaal transcript latest -H".to_string(),
             "Pass a full ID, unique prefix, registered alias, or `latest`; run `gaal ls --since 7d -H` to find a session first.".to_string(),
+        ),
+        "activity" if detail.starts_with("activity --inventory") => (
+            detail.to_string(),
+            "gaal activity --inventory --since 2026-05-25T00:00:00Z --before 2026-05-26T00:00:00Z".to_string(),
+            "Pass only the inventory flag and both RFC3339 timestamps with timezones.".to_string(),
         ),
         "activity" if detail.contains("--events") => (
             detail.to_string(),

@@ -5,6 +5,14 @@ search, transcripts and activity work without a model. Real generation sends
 session context to the configured worker through `agent-mux` and can spend
 tokens or local compute.
 
+## Pause handoff generation
+
+Set `enabled = false` under the `[handoff]` section of
+`$GAAL_HOME/config.toml` (normally `~/.gaal/config.toml`) to block generation
+and previews, including batch mode. Set it back to `true` or remove the setting
+to resume. The default is `true`. While paused, use `gaal activity` for dated
+transcript slices and `gaal recall` for existing handoffs.
+
 ## Preview a session
 
 ```bash

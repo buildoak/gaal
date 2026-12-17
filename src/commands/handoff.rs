@@ -284,8 +284,11 @@ struct HandoffRequest<'a> {
 
 /// Runs the `gaal create-handoff` workflow.
 pub fn run(args: HandoffArgs) -> Result<(), GaalError> {
-    window::check_mode(args.dry_run, args.batch)?;
     let mut config = try_load_config()?;
+    if !config.handoff.enabled {
+        return Err(GaalError::HandoffDisabled);
+    }
+    window::check_mode(args.dry_run, args.batch)?;
     if config.handoff.prompt.is_relative() {
         config.handoff.prompt = gaal_home().join(&config.handoff.prompt);
     }

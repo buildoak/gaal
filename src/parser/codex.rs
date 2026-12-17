@@ -55,20 +55,69 @@ pub(crate) fn parse_checked_snapshot(
     parse_snapshot(reader, path, offset, hints, None)
 }
 
-/// Read only original conversation text from a source with an indexed full
-/// thread ID. Keep the regular parser's ownership and mirror handling.
+#[derive(serde::Serialize)]
+pub(crate) struct ConversationMessage {
+    pub ts: String,
+    pub role: &'static str,
+    pub text: String,
+}
+
+struct ConversationCapture<'a> {
+    thread: &'a str,
+    include_tasks: bool,
+    tasks: Vec<(usize, ConversationMessage)>,
+}
+
+/// Read original conversation text using the regular ownership and mirror handling.
 pub(crate) fn parse_conversation_snapshot(
     reader: impl BufRead,
     path: &Path,
     expected_thread: &str,
-) -> Result<Vec<SessionEvent>> {
-    parse_snapshot(
+    include_tasks: bool,
+) -> Result<Vec<ConversationMessage>> {
+    let mut capture = ConversationCapture {
+        thread: expected_thread,
+        include_tasks,
+        tasks: Vec::new(),
+    };
+    let events = parse_snapshot(
         reader,
         path,
         0,
         &mut SnapshotHints::default(),
-        Some(expected_thread),
-    )
+        Some(&mut capture),
+    )?;
+    let mut events = events.into_iter();
+    let mut messages = Vec::new();
+    let mut cursor = 0;
+    for (index, task) in capture.tasks {
+        messages.extend(
+            events
+                .by_ref()
+                .take(index - cursor)
+                .filter_map(conversation_message),
+        );
+        messages.push(task);
+        cursor = index;
+    }
+    messages.extend(events.filter_map(conversation_message));
+    Ok(messages)
+}
+
+fn conversation_message(event: SessionEvent) -> Option<ConversationMessage> {
+    let (role, content) = match event.kind {
+        EventKind::UserMessage { content } => ("user", content),
+        EventKind::AssistantMessage { content, .. } => ("assistant", content),
+        _ => return None,
+    };
+    let ContentBlock::Text(text) = content.into_iter().next()? else {
+        return None;
+    };
+    Some(ConversationMessage {
+        ts: event.timestamp.unwrap_or_default(),
+        role,
+        text,
+    })
 }
 
 fn parse_snapshot(
@@ -76,8 +125,12 @@ fn parse_snapshot(
     path: &Path,
     offset: u64,
     hints: &mut SnapshotHints,
-    expected_thread: Option<&str>,
+    mut capture: Option<&mut ConversationCapture<'_>>,
 ) -> Result<Vec<SessionEvent>> {
+    let expected_thread = capture.as_ref().map(|capture| capture.thread);
+    let include_tasks = capture
+        .as_ref()
+        .is_some_and(|capture| capture.include_tasks);
     let strict = expected_thread.is_some();
     let mut events: Vec<SessionEvent> = Vec::new();
     let mut tool_meta_by_call_id: HashMap<String, (String, Value)> = HashMap::new();
@@ -85,7 +138,8 @@ fn parse_snapshot(
     let mut scope = CodexScope::for_path(path);
     let mut native = NativeState::default();
     let mut conversation = ConversationState::default();
-    let mut inherited_thread = None;
+    let mut identity = ConversationIdentity::default();
+    let mut pending_task_trigger = false;
 
     loop {
         let mut line = String::new();
@@ -117,10 +171,13 @@ fn parse_snapshot(
                 &record,
                 expected,
                 scope.header_seen,
-                &mut inherited_thread,
+                &mut identity,
                 line_start,
             )?;
         }
+        // A task trigger belongs to the immediately following source record.
+        // Consume it even when that record is outside the child scope.
+        let paired_task = std::mem::take(&mut pending_task_trigger);
         if !scope.accepts(&record) {
             if payload["type"] == "token_count" {
                 if let Some(total) = payload
@@ -178,7 +235,7 @@ fn parse_snapshot(
             "turn_context" => {
                 conversation.observe_turn(payload["turn_id"].as_str());
                 if strict {
-                    inherited_thread = None;
+                    identity.inherited_thread = None;
                     continue;
                 }
                 if let Some(id) = conversation.turn_id.as_deref() {
@@ -216,7 +273,7 @@ fn parse_snapshot(
                     .unwrap_or_default();
                 match event_type {
                     "task_started" => {
-                        inherited_thread = None;
+                        identity.inherited_thread = None;
                         if let Some(id) = record.pointer("/payload/turn_id").and_then(Value::as_str)
                         {
                             conversation.observe_turn(Some(id));
@@ -257,7 +314,7 @@ fn parse_snapshot(
                         if let Some(text) = legacy_user_text(&record, !strict) {
                             if strict {
                                 validate_conversation_timestamp(&record, line_start)?;
-                                inherited_thread = None;
+                                identity.inherited_thread = None;
                             }
                             let fresh =
                                 conversation.message(true, &text, &record, MessageSource::Legacy);
@@ -277,7 +334,7 @@ fn parse_snapshot(
                             {
                                 if strict {
                                     validate_conversation_timestamp(&record, line_start)?;
-                                    inherited_thread = None;
+                                    identity.inherited_thread = None;
                                 }
                                 let fresh = conversation.message(
                                     false,
@@ -386,7 +443,7 @@ fn parse_snapshot(
                         if let Some(text) = response_message_text(&record, user, !strict) {
                             if strict {
                                 validate_conversation_timestamp(&record, line_start)?;
-                                inherited_thread = None;
+                                identity.inherited_thread = None;
                             }
                             conversation.observe_turn(record.pointer("/payload/internal_chat_message_metadata_passthrough/turn_id").and_then(Value::as_str));
                             let fresh =
@@ -405,8 +462,33 @@ fn parse_snapshot(
                             }
                         }
                     }
-                } else if !strict && payload_type == "agent_message" && trigger_turn {
-                    if let Some(text) = response_message_text(&record, false, true) {
+                } else if payload_type == "agent_message" {
+                    if let Some(capture) = capture
+                        .as_deref_mut()
+                        .filter(|_| paired_task && !is_reasoning_message(&record))
+                    {
+                        validate_conversation_content(payload, false, line_start)?;
+                        let blocks = payload["content"].as_array().into_iter().flatten();
+                        let texts: Vec<_> = blocks
+                            .filter(|block| block["type"] == "input_text")
+                            .filter_map(|block| block["text"].as_str())
+                            .filter(|text| !text.trim().is_empty())
+                            .collect();
+                        if !texts.is_empty() {
+                            validate_conversation_timestamp(&record, line_start)?;
+                            capture.tasks.push((
+                                events.len(),
+                                ConversationMessage {
+                                    ts: ts.clone().unwrap_or_default(),
+                                    role: "task",
+                                    text: texts.join("\n"),
+                                },
+                            ));
+                        }
+                    } else if let Some(text) = (!strict && trigger_turn)
+                        .then(|| response_message_text(&record, false, true))
+                        .flatten()
+                    {
                         // A delivered task is a new user turn, not a mirror of
                         // an ordinary response_item/message or legacy event.
                         conversation.pending_mirror = None;
@@ -509,6 +591,7 @@ fn parse_snapshot(
             }
             "inter_agent_communication_metadata" => {
                 conversation.pending_trigger = payload["trigger_turn"].as_bool();
+                pending_task_trigger = include_tasks && conversation.pending_trigger == Some(true);
             }
             _ => {}
         }
@@ -521,11 +604,17 @@ fn parse_snapshot(
     Ok(events)
 }
 
+#[derive(Default)]
+struct ConversationIdentity {
+    inherited_thread: Option<String>,
+    root_session: Option<String>,
+}
+
 fn validate_conversation_record(
     record: &Value,
     expected: &str,
     header_seen: bool,
-    inherited_thread: &mut Option<String>,
+    identity: &mut ConversationIdentity,
     byte: u64,
 ) -> Result<()> {
     let kind = record["type"].as_str().filter(|kind| !kind.is_empty());
@@ -535,10 +624,18 @@ fn validate_conversation_record(
         "invalid Codex record at byte {byte}"
     );
     if kind == Some("session_meta") {
-        let id = thread_id_from_meta(record)
-            .filter(|id| crate::util::is_uuid(id))
-            .with_context(|| format!("missing native Codex thread ID at byte {byte}"))?;
-        let inherited_header = inherited_thread
+        let spawn = payload
+            .pointer("/source/subagent/thread_spawn")
+            .filter(|_| payload["multi_agent_version"] == "v2");
+        let id = if spawn.is_some() {
+            field(payload, "id")
+        } else {
+            thread_id_from_meta(record)
+        }
+        .filter(|id| crate::util::is_uuid(id))
+        .with_context(|| format!("missing native Codex thread ID at byte {byte}"))?;
+        let inherited_header = identity
+            .inherited_thread
             .as_deref()
             .is_some_and(|parent| id.eq_ignore_ascii_case(parent));
         anyhow::ensure!(
@@ -547,7 +644,7 @@ fn validate_conversation_record(
         );
         for claim in [
             payload.get("id"),
-            payload.get("session_id"),
+            payload.get("session_id").filter(|_| spawn.is_none()),
             record.get("session_id"),
         ]
         .into_iter()
@@ -561,8 +658,25 @@ fn validate_conversation_record(
                 "conflicting native Codex thread IDs at byte {byte}"
             );
         }
+        if let Some(spawn) = spawn {
+            if let Some(root) = validate_spawn_session(payload, spawn, &id, byte)? {
+                let root_session = identity.root_session.get_or_insert_with(|| root.to_owned());
+                anyhow::ensure!(
+                    root.eq_ignore_ascii_case(root_session),
+                    "conflicting Codex root session IDs at byte {byte}"
+                );
+            }
+        } else if inherited_header && parent_id(payload).is_none() {
+            anyhow::ensure!(
+                identity
+                    .root_session
+                    .as_deref()
+                    .is_none_or(|root| root.eq_ignore_ascii_case(&id)),
+                "conflicting Codex root session IDs at byte {byte}"
+            );
+        }
         if !header_seen || inherited_header {
-            *inherited_thread = parent_id(payload);
+            identity.inherited_thread = parent_id(payload);
         }
     } else {
         anyhow::ensure!(
@@ -583,6 +697,51 @@ fn validate_conversation_record(
         }
     }
     Ok(())
+}
+
+/// Codex multi-agent v2 stores the root conversation in payload.session_id.
+/// The native child thread is payload.id and its direct parent is thread_spawn.
+fn validate_spawn_session<'a>(
+    payload: &'a Value,
+    spawn: &Value,
+    thread: &str,
+    byte: u64,
+) -> Result<Option<&'a str>> {
+    let parent = spawn["parent_thread_id"]
+        .as_str()
+        .filter(|id| crate::util::is_uuid(id) && !id.eq_ignore_ascii_case(thread))
+        .with_context(|| format!("invalid Codex parent thread ID at byte {byte}"))?;
+    for claim in [
+        payload.get("parent_thread_id"),
+        payload.get("forked_from_id"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|claim| !claim.is_null())
+    {
+        anyhow::ensure!(
+            claim
+                .as_str()
+                .is_some_and(|id| id.eq_ignore_ascii_case(parent)),
+            "conflicting Codex parent thread IDs at byte {byte}"
+        );
+    }
+    let Some(root) = payload.get("session_id").filter(|claim| !claim.is_null()) else {
+        return Ok(None);
+    };
+    let root = root
+        .as_str()
+        .filter(|id| crate::util::is_uuid(id) && !id.eq_ignore_ascii_case(thread))
+        .with_context(|| format!("invalid Codex root session ID at byte {byte}"))?;
+    anyhow::ensure!(
+        match spawn["depth"].as_u64() {
+            Some(1) => root.eq_ignore_ascii_case(parent),
+            Some(2..) => !root.eq_ignore_ascii_case(parent),
+            _ => false,
+        },
+        "conflicting Codex root session and parent thread IDs at byte {byte}"
+    );
+    Ok(Some(root))
 }
 
 fn validate_conversation_content(payload: &Value, user: bool, byte: u64) -> Result<()> {

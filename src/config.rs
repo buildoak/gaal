@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub struct GaalConfig {
     /// LLM defaults used for generation operations.
     pub llm: LlmConfig,
-    /// Handoff generation prompt and output format.
+    /// Handoff generation settings.
     pub handoff: HandoffConfig,
     /// Agent multiplexer executable settings.
     #[serde(rename = "agent-mux")]
@@ -46,6 +46,8 @@ impl Default for LlmConfig {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(default)]
 pub struct HandoffConfig {
+    /// Whether to allow handoff generation and planning.
+    pub enabled: bool,
     /// Prompt path used by `gaal create-handoff`.
     pub prompt: PathBuf,
     /// Output format identifier.
@@ -55,6 +57,7 @@ pub struct HandoffConfig {
 impl Default for HandoffConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             prompt: gaal_home().join("prompts").join("handoff.md"),
             format: "markdown".to_string(),
         }
@@ -134,7 +137,14 @@ pub fn gaal_home() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::LlmConfig;
+    use super::{GaalConfig, LlmConfig};
+
+    #[test]
+    fn handoffs_default_to_enabled() {
+        assert!(GaalConfig::default().handoff.enabled);
+        let config: GaalConfig = toml::from_str("[handoff]\nformat = \"markdown\"").unwrap();
+        assert!(config.handoff.enabled);
+    }
 
     #[test]
     fn default_handoff_model_matches_current_agent_mux_codex_roster() {
