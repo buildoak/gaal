@@ -295,6 +295,8 @@ uses the result to continue the job.
    For exact conversation events from one indexed Codex session, pass
    `--events` and both timezone-aware bounds. The JSON contains full user and
    assistant text timestamped within the requested half-open window.
+   Add `--include-tasks` to include readable delegation records. Some Codex
+   versions store only the header in clear text. See [activity](docs/commands/activity.md).
 
    ```bash
    gaal activity --session 9ad81c91 --since 2026-06-01T00:00:00Z --before 2026-06-02T00:00:00Z --events

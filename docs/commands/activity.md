@@ -95,10 +95,12 @@ instant of each message with the half-open window `[since,before)` and emits
 full user and assistant text in source order. Select a specific indexed Codex
 session by native UUID, Gaal ID, unique prefix, or alias.
 
-Add `--include-tasks` to include delegated prompts that started a Codex agent
-turn. These appear at their source positions with `"role": "task"`. Ordinary
-status updates between agents and copied parent history are excluded. The flag
-requires `--events`.
+Add `--include-tasks` to include readable text from a delegation that started a
+Codex agent turn. Each such event keeps its source position and has
+`"role": "task"`. If Codex encrypted the assignment, the visible text can be
+just a task header ending in `Payload:`. Treat it as context. The header alone
+does not describe the requested work or establish a result. Gaal skips encrypted
+blocks, status updates and copied parent history. The flag requires `--events`.
 
 The command prints one JSON object to stdout. A verified window without
 conversation text returns `"events": []`. A source identity mismatch, a
