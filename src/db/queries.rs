@@ -1320,8 +1320,35 @@ pub fn list_sessions_overlapping_window(
     conn: &Connection,
     filter: &ActivityFilter,
 ) -> Result<Vec<SessionRow>, GaalError> {
+    use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
+
+    fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+        DateTime::parse_from_rfc3339(raw)
+            .map(|ts| ts.with_timezone(&Utc))
+            .ok()
+            .or_else(|| {
+                NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%.f")
+                    .ok()
+                    .map(|ts| ts.and_utc())
+            })
+    }
+
+    let since = parse_timestamp(&filter.since)
+        .ok_or_else(|| GaalError::ParseError(format!("invalid activity time: {}", filter.since)))?;
+    let before = parse_timestamp(&filter.before).ok_or_else(|| {
+        GaalError::ParseError(format!("invalid activity time: {}", filter.before))
+    })?;
+    // SQLite stores the original timestamp strings. Local dates can be one
+    // day away from UTC, so use date slack for the SQL prefilter and compare
+    // exact instants below, before applying the candidate limit.
+    let earliest_date = since.date_naive().pred_opt().map(|date| date.to_string());
+    let latest_date = before
+        .date_naive()
+        .succ_opt()
+        .filter(|date| date.year() <= 9999)
+        .map(|date| format!("{date}~"));
     let cwd_like = filter.cwd.as_ref().map(|value| format!("%{value}%"));
-    let limit = filter.limit.unwrap_or(250).max(1);
+    let limit = usize::try_from(filter.limit.unwrap_or(250).max(1)).unwrap_or(usize::MAX);
 
     let mut stmt = conn
         .prepare(
@@ -1336,10 +1363,12 @@ pub fn list_sessions_overlapping_window(
             WHERE (:engine IS NULL OR s.engine = :engine)
               AND (:cwd_like IS NULL OR s.cwd LIKE :cwd_like)
               AND (:include_subagents = 1 OR s.session_type != 'subagent')
-              AND s.started_at < :before
-              AND COALESCE(s.ended_at, s.last_event_at, s.started_at) >= :since
-            ORDER BY COALESCE(s.last_event_at, s.ended_at, s.started_at) DESC
-            LIMIT :limit
+              AND s.started_at < COALESCE(:latest_date, '~')
+              AND (
+                    s.started_at >= COALESCE(:earliest_date, '')
+                    OR s.ended_at >= COALESCE(:earliest_date, '')
+                    OR s.last_event_at >= COALESCE(:earliest_date, '')
+                  )
             "#,
         )
         .map_err(db_err)?;
@@ -1349,18 +1378,46 @@ pub fn list_sessions_overlapping_window(
             ":engine": filter.engine.as_deref(),
             ":cwd_like": cwd_like.as_deref(),
             ":include_subagents": filter.include_subagents as i64,
-            ":since": &filter.since,
-            ":before": &filter.before,
-            ":limit": limit,
+            ":earliest_date": earliest_date,
+            ":latest_date": latest_date,
         })
         .map_err(db_err)?;
 
-    let mut out = Vec::new();
+    let mut retained = BTreeMap::new();
     while let Some(row) = rows.next().map_err(db_err)? {
-        out.push(row_to_session(row).map_err(db_err)?);
+        let started = parse_timestamp(&row.get::<_, String>("started_at").map_err(db_err)?);
+        if started.is_some_and(|ts| ts >= before) {
+            continue;
+        }
+        let ended = row.get::<_, Option<String>>("ended_at").map_err(db_err)?;
+        let last_event = row
+            .get::<_, Option<String>>("last_event_at")
+            .map_err(db_err)?;
+        // A resumed session can have newer events after a recorded end.
+        let latest = started
+            .into_iter()
+            .chain(ended.as_deref().and_then(parse_timestamp))
+            .chain(last_event.as_deref().and_then(parse_timestamp))
+            .max();
+        let Some(latest) = latest.filter(|&ts| ts >= since) else {
+            continue;
+        };
+        let id = row.get::<_, String>("id").map_err(db_err)?;
+        let key = (latest, std::cmp::Reverse(id));
+        if retained.len() == limit
+            && retained
+                .first_key_value()
+                .is_some_and(|(oldest, _)| key <= *oldest)
+        {
+            continue;
+        }
+        retained.insert(key, row_to_session(row).map_err(db_err)?);
+        if retained.len() > limit {
+            retained.pop_first();
+        }
     }
 
-    Ok(out)
+    Ok(retained.into_values().rev().collect())
 }
 
 /// Count sessions matching the filter (ignoring LIMIT) for "Showing N of M" messages.
@@ -2633,6 +2690,90 @@ mod meta_tests {
 
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, "realmay25");
+    }
+
+    #[test]
+    fn activity_overlap_query_checks_fractional_half_open_bounds() {
+        let conn = fresh_conn();
+        for (id, ts) in [
+            ("early", "2026-05-24T20:00:00.000000099-04:00"),
+            ("lower", "2026-05-24T20:00:00.000000100-04:00"),
+            ("inside", "2026-05-25T00:00:00.000000199Z"),
+            ("upper", "2026-05-25T00:00:00.000000200+00:00"),
+        ] {
+            upsert_session(&conn, &test_session(id, ts, None, None)).unwrap();
+        }
+        upsert_session(
+            &conn,
+            &test_session(
+                "whole_second",
+                "2026-05-24T23:45:00Z",
+                None,
+                Some("2026-05-25T00:00:00.000Z"),
+            ),
+        )
+        .unwrap();
+
+        let mut filter = ActivityFilter {
+            since: "2026-05-25T00:00:00.000000100Z".to_string(),
+            before: "2026-05-25T00:00:00.000000200Z".to_string(),
+            include_subagents: true,
+            ..ActivityFilter::default()
+        };
+        let matching = |filter: &ActivityFilter| {
+            list_sessions_overlapping_window(&conn, filter)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(matching(&filter), ["inside", "lower"]);
+        filter.since = "2026-05-25T00:00:00Z".to_string();
+        assert_eq!(
+            matching(&filter),
+            ["inside", "lower", "early", "whole_second"]
+        );
+    }
+
+    #[test]
+    fn activity_overlap_query_sorts_resumed_sessions_by_instant_before_limiting() {
+        let conn = fresh_conn();
+        for session in [
+            test_session(
+                "resumed",
+                "2026-10-31T19:00:00-04:00",
+                Some("2026-11-01T04:59:00Z"),
+                Some("2026-11-01T01:18:00-05:00"),
+            ),
+            test_session(
+                "ended_later_than_last_event",
+                "2026-10-31T19:00:00-04:00",
+                Some("2026-11-01T12:10:00+06:00"),
+                Some("2026-11-01T04:59:00Z"),
+            ),
+            test_session("outside", "2026-11-01T01:20:00-05:00", None, None),
+        ] {
+            upsert_session(&conn, &session).unwrap();
+        }
+        let mut filter = ActivityFilter {
+            since: "2026-11-01T01:10:00-04:00".to_string(),
+            before: "2026-11-01T01:20:00-05:00".to_string(),
+            include_subagents: true,
+            ..ActivityFilter::default()
+        };
+        let matching = |filter: &ActivityFilter| {
+            list_sessions_overlapping_window(&conn, filter)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            matching(&filter),
+            ["resumed", "ended_later_than_last_event"]
+        );
+        filter.limit = Some(1);
+        assert_eq!(matching(&filter), ["resumed"]);
     }
 
     fn hermes_session(id: &str, started_at: &str) -> SessionRow {

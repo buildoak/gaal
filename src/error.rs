@@ -245,6 +245,11 @@ fn parse_error_message(command: &str, detail: &str) -> (String, String, String) 
             "gaal transcript latest -H".to_string(),
             "Pass a full ID, unique prefix, registered alias, or `latest`; run `gaal ls --since 7d -H` to find a session first.".to_string(),
         ),
+        "activity" if detail.contains("--events") => (
+            detail.to_string(),
+            "gaal activity --session 9ad81c91 --since 2026-05-25T00:00:00Z --before 2026-05-26T00:00:00Z --events".to_string(),
+            "Select a specific indexed Codex session and pass both RFC3339 timestamps with timezones.".to_string(),
+        ),
         "activity" if detail.contains("time bound") || detail.contains("--since") || detail.contains("--before") => (
             format!("The activity time window is invalid: {detail}"),
             "gaal activity --since 1d -H".to_string(),

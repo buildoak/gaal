@@ -16,6 +16,9 @@ use crate::error::GaalError;
 use crate::output::json::print_json;
 use crate::render::session_md::{render_session_activity_markdown_with_db, TimeWindow};
 
+mod events;
+pub use events::run as run_events;
+
 #[derive(Debug, Clone)]
 pub struct ActivityArgs {
     pub since: String,
@@ -373,7 +376,9 @@ fn parse_time_bound(raw: &str, upper_bound: bool) -> Result<String, GaalError> {
     }
 
     if let Ok(dt) = DateTime::parse_from_rfc3339(value) {
-        return Ok(format_rfc3339(dt.with_timezone(&Utc)));
+        return Ok(dt
+            .with_timezone(&Utc)
+            .to_rfc3339_opts(SecondsFormat::AutoSi, true));
     }
 
     for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"] {

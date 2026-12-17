@@ -39,9 +39,49 @@ gaal activity --session 9ad81c91 --since 2026-05-25 --before 2026-05-26
 gaal activity --engine codex --since 7d
 ```
 
+## Exact Codex conversation events
+
+```bash
+gaal activity --session 9ad81c91 \
+  --since 2026-05-25T00:00:00+04:00 \
+  --before 2026-05-26T00:00:00+04:00 --events
+```
+
+Both bounds are required RFC3339 timestamps with a timezone. Gaal compares the
+instant of each message with the half-open window `[since,before)` and emits
+full user and assistant text in source order. Select a specific indexed Codex
+session by native UUID, Gaal ID, unique prefix, or alias. Pass only the session
+selector and bounds with `--events`.
+
+The command prints one JSON object to stdout. A verified window without
+conversation text returns `"events": []`. A source identity mismatch, a
+corrupt or changing source, or missing or conflicting message timestamps
+produces an error before Gaal emits events. Both plain and compressed Codex
+rollouts are supported. The source must contain a session header matching its
+indexed native UUID.
+
+```json
+{
+  "schema": "gaal.activity.events.v1",
+  "session_id": "9ad81c91",
+  "thread_id": "019f0000-0000-7000-8000-00009ad81c91",
+  "engine": "codex",
+  "source_path": "/path/to/codex/rollout.jsonl",
+  "query_window": {
+    "since": "2026-05-25T00:00:00+04:00",
+    "before": "2026-05-26T00:00:00+04:00",
+    "semantics": "[since,before)"
+  },
+  "events": [
+    {"ts": "2026-05-25T03:07:55.125Z", "role": "user", "text": "Review the draft."}
+  ]
+}
+```
+
 ## Output
 
-Default output is JSON with:
+The default Markdown activity bundle includes overlapping turns. Its JSON
+response describes the rendered file and the selected sessions.
 
 - `path`, `size_bytes`, `estimated_tokens`, `warning`
 - `query_window`

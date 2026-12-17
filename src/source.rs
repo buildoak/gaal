@@ -2,7 +2,7 @@
 //! sizes; decoded byte positions are meaningful only within one archive read.
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
@@ -97,10 +97,16 @@ pub fn is_compressed(path: &Path) -> bool {
 /// Open one source without materializing an uncompressed file or invoking a
 /// shell. Preserve decoder errors, including a truncated final frame.
 pub fn open_jsonl(path: &Path) -> io::Result<Box<dyn BufRead>> {
-    let file = File::open(path)?;
+    jsonl_reader(File::open(path)?, path)
+}
+
+pub(crate) fn jsonl_reader<'a>(
+    reader: impl Read + 'a,
+    path: &Path,
+) -> io::Result<Box<dyn BufRead + 'a>> {
     if is_compressed(path) {
-        let decoder = zstd::stream::read::Decoder::new(file)?;
+        let decoder = zstd::stream::read::Decoder::new(reader)?;
         return Ok(Box::new(BufReader::new(decoder)));
     }
-    Ok(Box::new(BufReader::new(file)))
+    Ok(Box::new(BufReader::new(reader)))
 }

@@ -284,6 +284,14 @@ uses the result to continue the job.
    gaal activity --since 2026-06-01
    ```
 
+   For exact conversation events from one indexed Codex session, pass
+   `--events` and both timezone-aware bounds. The JSON contains full user and
+   assistant text timestamped within the requested half-open window.
+
+   ```bash
+   gaal activity --session 9ad81c91 --since 2026-06-01T00:00:00Z --before 2026-06-02T00:00:00Z --events
+   ```
+
 5. Identify themselves and leave continuity
 
    A running agent can discover its own session ID, then optionally create a
@@ -628,7 +636,7 @@ Run `gaal --help` and `gaal <command> --help` for the full current contract.
 | `gaal ls` | Fleet view across indexed sessions. |
 | `gaal inspect <id>` | Structured detail for one session, or batch mode with `--ids`. |
 | `gaal transcript <id>` | Render or locate markdown transcript output. Use `--stdout` to print the markdown. |
-| `gaal activity` | Create source-backed historical activity slices across sessions. Default output is path metadata; use `--stdout` to print markdown. |
+| `gaal activity` | Create source-backed historical activity slices. Use `--stdout` to print Markdown or `--events` for exact conversation JSON from one Codex session. |
 | `gaal who <verb> <target>` | Attribution query for `read`, `wrote`, `ran`, `touched`, `changed`, or `deleted`. |
 | `gaal search <query>` | Full-text search over indexed facts. |
 | `gaal recall <query>` | Search generated local handoffs. Use `--id <id>` for direct handoff lookup. |

@@ -3,6 +3,7 @@ use std::io::BufRead;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, FixedOffset};
 use serde_json::{json, Value};
 
 use super::types::CodexTurn;
@@ -46,17 +47,45 @@ pub(crate) struct SnapshotHints {
 
 /// Count malformed nonempty rows separately from valid but unknown records.
 pub(crate) fn parse_checked_snapshot(
-    mut reader: impl BufRead,
+    reader: impl BufRead,
     path: &Path,
     offset: u64,
     hints: &mut SnapshotHints,
 ) -> Result<Vec<SessionEvent>> {
+    parse_snapshot(reader, path, offset, hints, None)
+}
+
+/// Read only original conversation text from a source with an indexed full
+/// thread ID. Keep the regular parser's ownership and mirror handling.
+pub(crate) fn parse_conversation_snapshot(
+    reader: impl BufRead,
+    path: &Path,
+    expected_thread: &str,
+) -> Result<Vec<SessionEvent>> {
+    parse_snapshot(
+        reader,
+        path,
+        0,
+        &mut SnapshotHints::default(),
+        Some(expected_thread),
+    )
+}
+
+fn parse_snapshot(
+    mut reader: impl BufRead,
+    path: &Path,
+    offset: u64,
+    hints: &mut SnapshotHints,
+    expected_thread: Option<&str>,
+) -> Result<Vec<SessionEvent>> {
+    let strict = expected_thread.is_some();
     let mut events: Vec<SessionEvent> = Vec::new();
     let mut tool_meta_by_call_id: HashMap<String, (String, Value)> = HashMap::new();
     let mut line_offset = 0_u64;
     let mut scope = CodexScope::for_path(path);
     let mut native = NativeState::default();
     let mut conversation = ConversationState::default();
+    let mut inherited_thread = None;
 
     loop {
         let mut line = String::new();
@@ -76,12 +105,22 @@ pub(crate) fn parse_checked_snapshot(
 
         let record: Value = match serde_json::from_str(trimmed) {
             Ok(value) => value,
+            Err(_) if strict => anyhow::bail!("malformed Codex JSON at byte {line_start}"),
             Err(_) => {
                 hints.malformed += 1;
                 continue;
             }
         };
         let payload = &record["payload"];
+        if let Some(expected) = expected_thread {
+            validate_conversation_record(
+                &record,
+                expected,
+                scope.header_seen,
+                &mut inherited_thread,
+                line_start,
+            )?;
+        }
         if !scope.accepts(&record) {
             if payload["type"] == "token_count" {
                 if let Some(total) = payload
@@ -108,7 +147,7 @@ pub(crate) fn parse_checked_snapshot(
                 let version = field(payload, "cli_version");
                 let forked_from_id = parent_id(payload);
                 conversation = ConversationState::default();
-                if !should_emit {
+                if strict || !should_emit {
                     continue;
                 }
                 let agent_role = record
@@ -138,6 +177,10 @@ pub(crate) fn parse_checked_snapshot(
             }
             "turn_context" => {
                 conversation.observe_turn(payload["turn_id"].as_str());
+                if strict {
+                    inherited_thread = None;
+                    continue;
+                }
                 if let Some(id) = conversation.turn_id.as_deref() {
                     let turn = native.observe_turn(id, payload, ts.as_deref());
                     if should_emit {
@@ -173,9 +216,13 @@ pub(crate) fn parse_checked_snapshot(
                     .unwrap_or_default();
                 match event_type {
                     "task_started" => {
+                        inherited_thread = None;
                         if let Some(id) = record.pointer("/payload/turn_id").and_then(Value::as_str)
                         {
                             conversation.observe_turn(Some(id));
+                            if strict {
+                                continue;
+                            }
                             let turn = native.observe_turn(id, payload, ts.as_deref());
                             if should_emit {
                                 hints.starts.push((line_start, id.to_owned()));
@@ -189,6 +236,9 @@ pub(crate) fn parse_checked_snapshot(
                         }
                     }
                     "item_completed" => {
+                        if strict {
+                            continue;
+                        }
                         native.observe_item(
                             payload,
                             scope.thread_id.as_deref(),
@@ -204,7 +254,11 @@ pub(crate) fn parse_checked_snapshot(
                         );
                     }
                     "user_message" => {
-                        if let Some(text) = legacy_user_text(&record) {
+                        if let Some(text) = legacy_user_text(&record, !strict) {
+                            if strict {
+                                validate_conversation_timestamp(&record, line_start)?;
+                                inherited_thread = None;
+                            }
                             let fresh =
                                 conversation.message(true, &text, &record, MessageSource::Legacy);
                             if fresh && should_emit {
@@ -219,7 +273,12 @@ pub(crate) fn parse_checked_snapshot(
                     }
                     "agent_message" => {
                         if !is_reasoning_message(&record) {
-                            if let Some(text) = extract_assistant_text(&record, event_type) {
+                            if let Some(text) = extract_assistant_text(&record, event_type, !strict)
+                            {
+                                if strict {
+                                    validate_conversation_timestamp(&record, line_start)?;
+                                    inherited_thread = None;
+                                }
                                 let fresh = conversation.message(
                                     false,
                                     &text,
@@ -237,7 +296,12 @@ pub(crate) fn parse_checked_snapshot(
                     }
                     "task_complete" => {
                         conversation.pending_trigger = None;
-                        let assistant_text = extract_assistant_text(&record, event_type);
+                        if strict {
+                            // The completion carries a copy of an earlier reply.
+                            conversation.pending_mirror = None;
+                            continue;
+                        }
+                        let assistant_text = extract_assistant_text(&record, event_type, true);
                         let stop_reason = extract_codex_stop_reason(&record);
 
                         // Compare only the latest reply in this turn, including
@@ -268,7 +332,7 @@ pub(crate) fn parse_checked_snapshot(
                         }
                     }
                     "token_count" => {
-                        if !should_emit {
+                        if strict || !should_emit {
                             continue;
                         }
                         // Codex emits duplicate token_count events per turn
@@ -316,7 +380,14 @@ pub(crate) fn parse_checked_snapshot(
                     if matches!(role, Some("user" | "assistant")) && !is_reasoning_message(&record)
                     {
                         let user = role == Some("user");
-                        if let Some(text) = response_message_text(&record, user) {
+                        if strict {
+                            validate_conversation_content(payload, user, line_start)?;
+                        }
+                        if let Some(text) = response_message_text(&record, user, !strict) {
+                            if strict {
+                                validate_conversation_timestamp(&record, line_start)?;
+                                inherited_thread = None;
+                            }
                             conversation.observe_turn(record.pointer("/payload/internal_chat_message_metadata_passthrough/turn_id").and_then(Value::as_str));
                             let fresh =
                                 conversation.message(user, &text, &record, MessageSource::Response);
@@ -334,8 +405,8 @@ pub(crate) fn parse_checked_snapshot(
                             }
                         }
                     }
-                } else if payload_type == "agent_message" && trigger_turn {
-                    if let Some(text) = response_message_text(&record, false) {
+                } else if !strict && payload_type == "agent_message" && trigger_turn {
+                    if let Some(text) = response_message_text(&record, false, true) {
                         // A delivered task is a new user turn, not a mirror of
                         // an ordinary response_item/message or legacy event.
                         conversation.pending_mirror = None;
@@ -353,6 +424,9 @@ pub(crate) fn parse_checked_snapshot(
 
                 if matches!(payload_type, "function_call" | "custom_tool_call") {
                     conversation.pending_mirror = None;
+                    if strict {
+                        continue;
+                    }
                     let id = record
                         .pointer("/payload/call_id")
                         .and_then(Value::as_str)
@@ -390,7 +464,7 @@ pub(crate) fn parse_checked_snapshot(
                     "function_call_output" | "custom_tool_call_output"
                 ) {
                     conversation.pending_mirror = None;
-                    if !should_emit {
+                    if strict || !should_emit {
                         continue;
                     }
                     let tool_use_id = record
@@ -424,7 +498,7 @@ pub(crate) fn parse_checked_snapshot(
                     });
                 }
 
-                if should_emit {
+                if !strict && should_emit {
                     if let Some(usage) = extract_response_item_usage_event(&record) {
                         events.push(SessionEvent {
                             timestamp: ts.clone(),
@@ -440,8 +514,149 @@ pub(crate) fn parse_checked_snapshot(
         }
     }
 
+    if strict && !scope.header_seen {
+        anyhow::bail!("Codex source has no session header to verify its thread identity");
+    }
     native.remove_mirrors(&mut events);
     Ok(events)
+}
+
+fn validate_conversation_record(
+    record: &Value,
+    expected: &str,
+    header_seen: bool,
+    inherited_thread: &mut Option<String>,
+    byte: u64,
+) -> Result<()> {
+    let kind = record["type"].as_str().filter(|kind| !kind.is_empty());
+    let payload = &record["payload"];
+    anyhow::ensure!(
+        kind.is_some() && payload.is_object(),
+        "invalid Codex record at byte {byte}"
+    );
+    if kind == Some("session_meta") {
+        let id = thread_id_from_meta(record)
+            .filter(|id| crate::util::is_uuid(id))
+            .with_context(|| format!("missing native Codex thread ID at byte {byte}"))?;
+        let inherited_header = inherited_thread
+            .as_deref()
+            .is_some_and(|parent| id.eq_ignore_ascii_case(parent));
+        anyhow::ensure!(
+            id.eq_ignore_ascii_case(expected) || inherited_header,
+            "Codex source identity does not match indexed thread {expected} at byte {byte}"
+        );
+        for claim in [
+            payload.get("id"),
+            payload.get("session_id"),
+            record.get("session_id"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|claim| !claim.is_null())
+        {
+            anyhow::ensure!(
+                claim
+                    .as_str()
+                    .is_some_and(|claim| claim.eq_ignore_ascii_case(&id)),
+                "conflicting native Codex thread IDs at byte {byte}"
+            );
+        }
+        if !header_seen || inherited_header {
+            *inherited_thread = parent_id(payload);
+        }
+    } else {
+        anyhow::ensure!(
+            header_seen,
+            "Codex source has no session header before the record at byte {byte}"
+        );
+        if matches!(kind, Some("event_msg" | "response_item")) {
+            anyhow::ensure!(
+                payload["type"].is_string(),
+                "missing Codex payload type at byte {byte}"
+            );
+        }
+        if kind == Some("response_item") && payload["type"] == "message" {
+            anyhow::ensure!(
+                payload["role"].is_string(),
+                "missing Codex message role at byte {byte}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_conversation_content(payload: &Value, user: bool, byte: u64) -> Result<()> {
+    let blocks = payload["content"]
+        .as_array()
+        .with_context(|| format!("missing Codex message content at byte {byte}"))?;
+    for block in blocks {
+        let kind = block["type"]
+            .as_str()
+            .with_context(|| format!("invalid Codex message content at byte {byte}"))?;
+        anyhow::ensure!(
+            !matches!(kind, "input_text" | "output_text" | "text") || block["text"].is_string(),
+            "invalid Codex message text at byte {byte}"
+        );
+    }
+    if let Some(kinds) = user
+        .then(|| payload.pointer("/internal_chat_message_metadata_passthrough/content_item_kinds"))
+        .flatten()
+    {
+        let unambiguous = kinds.as_array().is_some_and(|labels| {
+            (labels.len() == blocks.len() && labels.iter().all(Value::is_string))
+                || (!labels.is_empty()
+                    && labels
+                        .iter()
+                        .all(|label| label.as_str().is_some_and(setup_kind)))
+        });
+        anyhow::ensure!(unambiguous, "ambiguous Codex message labels at byte {byte}");
+    }
+    Ok(())
+}
+
+/// Chrono compares instants at nanosecond resolution. Retain any finer decimal
+/// digits so exact boundary comparisons never round an otherwise valid time.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ConversationTime<'a> {
+    instant: DateTime<FixedOffset>,
+    subnanoseconds: &'a str,
+}
+
+pub(crate) fn parse_conversation_time(raw: &str) -> Option<ConversationTime<'_>> {
+    if !matches!(raw.as_bytes().get(10), Some(b'T' | b't')) {
+        return None;
+    }
+    let instant = DateTime::parse_from_rfc3339(raw).ok()?;
+    let subnanoseconds = if raw.as_bytes().get(19) == Some(&b'.') {
+        let fraction = &raw[20..];
+        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        fraction[digits.min(9)..digits].trim_end_matches('0')
+    } else {
+        ""
+    };
+    Some(ConversationTime {
+        instant,
+        subnanoseconds,
+    })
+}
+
+fn validate_conversation_timestamp(record: &Value, byte: u64) -> Result<()> {
+    let mut stamps = [
+        record.get("timestamp"),
+        record.pointer("/payload/timestamp"),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|value| value.as_str().and_then(parse_conversation_time));
+    let first = stamps
+        .next()
+        .flatten()
+        .with_context(|| format!("missing or invalid Codex message timestamp at byte {byte}"))?;
+    anyhow::ensure!(
+        stamps.all(|stamp| stamp.as_ref() == Some(&first)),
+        "conflicting or invalid Codex message timestamps at byte {byte}"
+    );
+    Ok(())
 }
 
 /// UUIDv7 carries its creation time in the high 48 bits. Ignore other UUID
@@ -507,9 +722,7 @@ impl CodexScope {
         let payload = &record["payload"];
         let kind = record["type"].as_str().unwrap_or_default();
         if kind == "session_meta" {
-            let id = field(payload, "id")
-                .or_else(|| field(payload, "session_id"))
-                .or_else(|| field(record, "session_id"));
+            let id = thread_id_from_meta(record);
             if self.header_seen {
                 // Even unmarked thread_spawn children can copy a parent
                 // preamble. A repeated header for our own ID is harmless.
@@ -581,6 +794,12 @@ impl CodexScope {
             .zip(payload["turn_id"].as_str())
             .and_then(|(thread, turn)| turn_belongs_to_child(thread, turn))
     }
+}
+
+fn thread_id_from_meta(record: &Value) -> Option<String> {
+    field(&record["payload"], "id")
+        .or_else(|| field(&record["payload"], "session_id"))
+        .or_else(|| field(record, "session_id"))
 }
 
 fn field(value: &Value, key: &str) -> Option<String> {
@@ -910,22 +1129,23 @@ fn assistant_message(text: String, record: &Value, stop_reason: Option<String>) 
     }
 }
 
-fn legacy_user_text(record: &Value) -> Option<String> {
+fn legacy_user_text(record: &Value, include_image: bool) -> Option<String> {
     record
         .pointer("/payload/message")
         .and_then(Value::as_str)
-        .filter(|text| !text.trim().is_empty())
+        .filter(|text| !text.trim().is_empty() && (include_image || !whole_setup_block(text)))
         .map(str::to_string)
         .or_else(|| {
-            ["/payload/images", "/payload/local_images"]
-                .iter()
-                .any(|path| {
-                    record
-                        .pointer(path)
-                        .and_then(Value::as_array)
-                        .is_some_and(|images| !images.is_empty())
-                })
-                .then(|| "[Image]".to_string())
+            (include_image
+                && ["/payload/images", "/payload/local_images"]
+                    .iter()
+                    .any(|path| {
+                        record
+                            .pointer(path)
+                            .and_then(Value::as_array)
+                            .is_some_and(|images| !images.is_empty())
+                    }))
+            .then(|| "[Image]".to_string())
         })
 }
 
@@ -1006,7 +1226,7 @@ pub(crate) fn matches_legacy_setup(
             || block["type"] != "input_text"
             || block["text"].as_str() != Some(text.as_str())
             || !whole_setup_block(text)
-            || response_message_text(&record, true).is_some()
+            || response_message_text(&record, true, true).is_some()
         {
             return Ok(false);
         }
@@ -1014,7 +1234,7 @@ pub(crate) fn matches_legacy_setup(
     Ok(saw_header && bytes == decoded_len && prompts.next().is_none())
 }
 
-fn response_message_text(record: &Value, user: bool) -> Option<String> {
+fn response_message_text(record: &Value, user: bool, include_image: bool) -> Option<String> {
     let blocks = record.pointer("/payload/content")?.as_array()?;
     let kinds = record
         .pointer("/payload/internal_chat_message_metadata_passthrough/content_item_kinds")
@@ -1058,7 +1278,7 @@ fn response_message_text(record: &Value, user: bool) -> Option<String> {
     }
     if !texts.is_empty() {
         Some(texts.join("\n"))
-    } else if image {
+    } else if include_image && image {
         Some("[Image]".to_string())
     } else {
         None
@@ -1150,7 +1370,7 @@ fn extract_tool_name(record: &Value, payload_type: &str) -> String {
         .to_string()
 }
 
-fn extract_assistant_text(record: &Value, event_type: &str) -> Option<String> {
+fn extract_assistant_text(record: &Value, event_type: &str, trim: bool) -> Option<String> {
     let primary = if event_type == "task_complete" {
         "/payload/last_agent_message"
     } else {
@@ -1166,9 +1386,9 @@ fn extract_assistant_text(record: &Value, event_type: &str) -> Option<String> {
         .pointer(primary)
         .and_then(Value::as_str)
         .or_else(|| record.pointer(fallback).and_then(Value::as_str))
-        .map(str::trim)
+        .map(|text| if trim { text.trim() } else { text })
         .unwrap_or_default();
-    (!text.is_empty()).then(|| text.to_string())
+    (!text.trim().is_empty()).then(|| text.to_string())
 }
 
 #[cfg(test)]

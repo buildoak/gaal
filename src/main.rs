@@ -138,7 +138,7 @@ enum Commands {
 
     /// Render source-backed transcript slices across a time window.
     #[command(
-        after_long_help = "Examples:\n  gaal activity --since 1d\n  gaal activity --since 2026-05-25 --before 2026-05-26 --stdout\n  gaal activity --session 9ad81c91 --since 2026-05-25 --before 2026-05-26\n  gaal activity --engine codex --since 7d"
+        after_long_help = "Examples:\n  gaal activity --since 1d\n  gaal activity --since 2026-05-25 --before 2026-05-26 --stdout\n  gaal activity --session 9ad81c91 --since 2026-05-25 --before 2026-05-26\n  gaal activity --engine codex --since 7d\n  gaal activity --session 9ad81c91 --since 2026-05-25T00:00:00Z --before 2026-05-26T00:00:00Z --events"
     )]
     Activity {
         /// Lower bound: duration/date/RFC3339. Default: 1d.
@@ -165,6 +165,13 @@ enum Commands {
         /// Dump markdown to stdout instead of returning file path as JSON.
         #[arg(long)]
         stdout: bool,
+        /// Print timestamped Codex conversation messages in the explicit window as JSON.
+        #[arg(
+            long,
+            requires_all = ["session", "since", "before"],
+            conflicts_with_all = ["engine", "cwd", "skip_subagents", "force", "stdout", "limit", "human"]
+        )]
+        events: bool,
         /// Max DB candidates to render.
         #[arg(long, default_value_t = 250)]
         limit: usize,
@@ -579,8 +586,17 @@ fn run(cli: Cli) -> Result<(), GaalError> {
             skip_subagents,
             force,
             stdout,
+            events,
             limit,
         } => {
+            if events {
+                if human {
+                    return Err(GaalError::ParseError(
+                        "activity --events conflicts with --human".to_string(),
+                    ));
+                }
+                return gaal::commands::activity::run_events(session, since, before);
+            }
             let args = gaal::commands::activity::ActivityArgs {
                 since,
                 before,

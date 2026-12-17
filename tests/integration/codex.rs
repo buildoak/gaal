@@ -6,6 +6,8 @@ use std::process::Command;
 use gaal::parser::{codex, ContentBlock, EventKind, SessionEvent};
 use serde_json::{json, Value};
 
+#[path = "codex_activity_events.rs"]
+mod codex_activity_events;
 #[path = "codex_identity.rs"]
 mod codex_identity;
 #[path = "codex_sources.rs"]
