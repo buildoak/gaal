@@ -321,6 +321,12 @@ fn validate_limit(limit: usize) -> Result<(), GaalError> {
     Ok(())
 }
 
+fn literal_colon(word: &str) -> bool {
+    word.split_once(':').is_some_and(|(prefix, rest)| {
+        !prefix.is_empty() && (prefix.bytes().all(|c| c.is_ascii_digit()) || rest.starts_with("//"))
+    })
+}
+
 // Change only implicit, unfielded term lists. In particular "+one two"
 // still makes the second term optional, and a quoted phrase stays intact.
 fn parse_search_query(
@@ -329,6 +335,24 @@ fn parse_search_query(
     any: bool,
 ) -> Result<Box<dyn Query>, GaalError> {
     use tantivy::query_grammar::{parse_query, UserInputAst, UserInputLeaf};
+    // Times, numeric identifiers and URLs are text, even though the colon
+    // also introduces a field selector. Leave explicit quotes untouched.
+    let normalized;
+    let mut query = query;
+    if !query.contains(['"', '\'', '\\']) && query.split_whitespace().any(literal_colon) {
+        normalized = query
+            .split_whitespace()
+            .map(|word| {
+                if literal_colon(word) {
+                    format!("\"{word}\"")
+                } else {
+                    word.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        query = &normalized;
+    }
     let ast = parse_query(query)
         .or_else(|err| {
             // Code like sqrt(36) can collide with grouping syntax. Preserve

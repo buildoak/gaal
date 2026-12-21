@@ -607,7 +607,8 @@ fn plain_search_requires_all_terms_and_preserves_explicit_expressions() {
          ('aaaaaaaa','2026-12-05T04:00:00Z',4,'command',NULL,'unit test'),
          ('aaaaaaaa','2026-12-05T05:00:00Z',5,'command','cargo','test'),
          ('aaaaaaaa','2026-12-05T06:00:00Z',6,'command',NULL,'src/main.rs sqrt(36)'),
-         ('aaaaaaaa','2026-12-05T07:00:00Z',7,'command',NULL,'src/main.rs sqrt(42)');"
+         ('aaaaaaaa','2026-12-05T07:00:00Z',7,'command',NULL,'src/main.rs sqrt(42)'),
+         ('aaaaaaaa','2026-12-05T08:00:00Z',8,'command',NULL,'meeting at 19:25 https://example.org/docs');"
     ).unwrap();
     f.build();
     let search = |q: &str| f.json(&["search", q, "--since", "2026-12-01"]);
@@ -638,6 +639,8 @@ fn plain_search_requires_all_terms_and_preserves_explicit_expressions() {
     assert_eq!(search("\"cargo test\"")["total"], 1);
     assert_eq!(search("src/main.rs sqrt(36)")["total"], 1);
     assert_eq!(search("src/main.rs")["total"], 2);
+    assert_eq!(search("meeting 19:25")["total"], 1);
+    assert_eq!(search("https://example.org/docs")["total"], 1);
     let miss = f.error(&["search", "cargo missing", "--since", "2026-12-01"], 1);
     assert!(miss["hint"].as_str().unwrap().contains("--any"));
     for invalid in ["", "\"cargo test", "badfield:value"] {
