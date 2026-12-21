@@ -159,9 +159,11 @@ pub fn run(args: SearchArgs) -> Result<(), GaalError> {
         args.field,
         args.limit,
         args.context,
-        Some(&since_bound),
-        args.engine.as_deref(),
-        sessions,
+        SearchScope {
+            since: Some(&since_bound),
+            engine: args.engine.as_deref(),
+            sessions,
+        },
     )?;
     check_snapshot()?;
     if args.human && skipped_invalid_timestamps > 0 {
@@ -302,7 +304,10 @@ pub fn search_facts(
     field_filter: SearchField,
     limit: usize,
 ) -> Result<Vec<SearchResult>, GaalError> {
-    Ok(search_facts_with_context(query, false, field_filter, limit, 2, None, None, None)?.results)
+    Ok(
+        search_facts_with_context(query, false, field_filter, limit, 2, SearchScope::default())?
+            .results,
+    )
 }
 
 #[derive(Default)]
@@ -390,16 +395,26 @@ fn parse_search_query(
         .map_err(|err| GaalError::ParseError(format!("Invalid search expression: {err}")))
 }
 
+#[derive(Default)]
+struct SearchScope<'a> {
+    since: Option<&'a DateTime<Utc>>,
+    engine: Option<&'a str>,
+    sessions: Option<HashSet<String>>,
+}
+
 fn search_facts_with_context(
     query: &str,
     any: bool,
     field_filter: SearchField,
     limit: usize,
     context: usize,
-    since: Option<&DateTime<Utc>>,
-    engine: Option<&str>,
-    sessions: Option<HashSet<String>>,
+    scope: SearchScope<'_>,
 ) -> Result<SearchMatches, GaalError> {
+    let SearchScope {
+        since,
+        engine,
+        sessions,
+    } = scope;
     validate_limit(limit)?;
     if query.trim().is_empty() {
         return Err(GaalError::ParseError("query cannot be empty".to_string()));
