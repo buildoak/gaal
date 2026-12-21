@@ -1,5 +1,21 @@
 # Troubleshooting — gaal
 
+## Pending search refresh
+
+A scheduled writer may have updated SQLite while the matching search snapshot
+is still being published. Capture the exit code and stderr separately.
+
+1. Only for `gaal search` exit 10 with the exact JSON `error` (or human diagnostic)
+   `A search refresh is pending. Results could be stale.`, discard stdout,
+   wait 2 seconds and rerun the same arguments once.
+2. On success use only the new stdout. Exit 1 means no match for that query.
+   A second pending reply means search is still stale. Report it and stop.
+3. Surface every other failure immediately, including a missing index on exit 10.
+   Never combine output, claim history is absent or trigger indexing as a retry.
+
+For a persistent problem `gaal index status` exposes `search_refresh_pending`.
+Keep any authorized maintenance separate.
+
 ## Known Issues
 
 | Issue | Symptom | Cause | Workaround |

@@ -175,10 +175,15 @@ ln -sf "$PWD/target/release/gaal" "$HOME/.local/bin/gaal"
 "$HOME/.local/bin/gaal" --version
 ```
 
-Before configuring any scheduled job, verify the exact binary path it will run:
+Before debugging, upgrading or configuring a scheduled job, check the
+affected shell. Follow symlinks, compare `--version` and command help on each
+distinct path, and verify the absolute path used by the scheduler. Two builds
+can report the same version while supporting different flags.
 
 ```bash
 command -v gaal
+type -a gaal
+which -a gaal
 gaal --version
 ```
 

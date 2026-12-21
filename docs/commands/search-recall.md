@@ -56,8 +56,9 @@ Filters apply before the page limit. `total` counts all eligible facts, even
 when only one is shown. Ties are ordered by timestamp and fact identity for a
 fixed index. `skipped_invalid_timestamps` counts otherwise matching facts with
 unusable times. `--context` budgets snippet characters (120 plus 80 per unit).
-A pending search refresh returns exit 10 with a recovery hint. Wait for the
-current writer or finish an interrupted backfill before trusting an empty result.
+A pending refresh returns exit 10 without results. Only for the explicit
+pending message, wait 2 seconds and retry once. Report continued staleness
+or any other error. See the [agent retry rule](../../skill/references/troubleshooting.md#pending-search-refresh).
 
 For exact command words include the quotes inside the query.
 
