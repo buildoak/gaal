@@ -312,7 +312,12 @@ uses the result to continue the job.
    For exact conversation events from one indexed Codex session, pass
    `--events` and both timezone-aware bounds. The JSON contains full user and
    assistant text timestamped within the requested half-open window.
-   Add `--include-tasks` to include readable delegation records. Some Codex
+   Add `--view finals` for explicit Codex final answers or `--view dialogue`
+   for user messages and finals in source order. `--view all` keeps commentary
+   and exposes phase, status and native turn IDs. Multiple prompts can share
+   a turn. Use `inspect --turns` to check the model and effort by turn ID.
+
+   Add `--include-tasks` to include readable delegation records with all messages or dialogue. Some Codex
    versions store only the header in clear text. See [activity](docs/commands/activity.md).
 
    ```bash

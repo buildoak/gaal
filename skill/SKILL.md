@@ -16,6 +16,7 @@ Without `ls --started` or `search --any`, expect older UTC-start or any-term def
 | Attribute work | `gaal who wrote --since 7d src/main.rs` or `gaal who ran cargo`. Use search with `--field commands` for command arguments. |
 | Inspect evidence | `gaal inspect <id> --trace`, `--turns --commands` for Codex execution, or `--ids a1b2,c3d4` for a batch. `gaal resolve <id>` locates sources. |
 | Read history | `gaal transcript <id>` or `gaal activity --since 1d` returns Markdown path metadata. Add `--stdout` to read it. |
+| Codex approvals | `gaal activity --session <id> --events --view dialogue --since <RFC3339> --before <RFC3339>` returns users and explicit finals. Use `finals` for answers alone or `all` for commentary too. Join `turn_id` to `inspect --turns`. Several prompts can share one turn. |
 | Recover context | `gaal recall "topic" --strict --format brief` searches generated handoffs. Check coverage and verify against source evidence. |
 | Identify self | Run `gaal salt`, then `gaal find-salt <literal-token>` in a separate tool call. |
 

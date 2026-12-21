@@ -14,9 +14,32 @@ use crate::parser::codex::{
 };
 use crate::source::{current_path, is_compressed, jsonl_reader};
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum EventView {
+    /// All messages with source phase, status and native turn ID.
+    All,
+    /// Only explicit assistant final answers.
+    Finals,
+    /// User messages and explicit finals in source order, including steering.
+    Dialogue,
+}
+
+impl EventView {
+    fn accepts(self, m: &ConversationMessage) -> bool {
+        match self {
+            Self::All => true,
+            Self::Finals => m.is_final(),
+            Self::Dialogue => m.role != "assistant" || m.is_final(),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct ActivityEvents {
     schema: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    view: Option<EventView>,
     session_id: String,
     thread_id: String,
     engine: &'static str,
@@ -31,6 +54,21 @@ pub fn run(
     before: Option<String>,
     include_tasks: bool,
 ) -> Result<(), GaalError> {
+    run_view(session, since, before, include_tasks, None)
+}
+
+pub fn run_view(
+    session: Option<String>,
+    since: String,
+    before: Option<String>,
+    include_tasks: bool,
+    view: Option<EventView>,
+) -> Result<(), GaalError> {
+    if include_tasks && view == Some(EventView::Finals) {
+        return Err(GaalError::ParseError(
+            "activity --events --view finals excludes --include-tasks".into(),
+        ));
+    }
     let Some(id) = session.as_deref().filter(|id| *id != "latest") else {
         return Err(GaalError::ParseError(
             "activity --events needs a specific Codex session reference".to_string(),
@@ -72,23 +110,46 @@ pub fn run(
     let indexed_size = (!is_compressed(indexed_path))
         .then(|| u64::try_from(session.last_indexed_offset).ok())
         .flatten();
-    let parsed = read_source(&source_path, &thread_id, indexed_size, include_tasks)?;
+    let mut events = Vec::new();
+    let mut invalid_timestamp = false;
+    read_source(
+        &source_path,
+        &thread_id,
+        indexed_size,
+        include_tasks,
+        |mut message| {
+            // The strict reader validates every message, even outside this view.
+            if view.is_some_and(|v| !v.accepts(&message)) {
+                return;
+            }
+            let Some(instant) = parse_conversation_time(&message.ts) else {
+                invalid_timestamp = true;
+                return;
+            };
+            if since_time <= instant && instant < before_time {
+                if view.is_none() {
+                    message.evidence = None;
+                }
+                events.push(message);
+            }
+        },
+    )?;
     if std::path::absolute(current_path("codex", &session.jsonl_path))? != source_path {
         return Err(changed_source());
     }
 
-    let mut events = Vec::new();
-    for message in parsed {
-        let instant = parse_conversation_time(&message.ts).ok_or_else(|| {
-            GaalError::ParseError("missing or invalid Codex message timestamp".to_string())
-        })?;
-        if since_time <= instant && instant < before_time {
-            events.push(message);
-        }
+    if invalid_timestamp {
+        return Err(GaalError::ParseError(
+            "missing or invalid Codex message timestamp".into(),
+        ));
     }
-
     print_json(&ActivityEvents {
-        schema: "gaal.activity.events.v1",
+        schema: if view.is_some() {
+            "gaal.activity.events.v2"
+        } else {
+            "gaal.activity.events.v1"
+        },
+        view,
         session_id: session.id,
         thread_id,
         engine: "codex",
@@ -118,7 +179,8 @@ fn read_source(
     thread: &str,
     indexed_size: Option<u64>,
     include_tasks: bool,
-) -> Result<Vec<ConversationMessage>, GaalError> {
+    emit: impl FnMut(ConversationMessage),
+) -> Result<(), GaalError> {
     let initial = fs::metadata(path)?;
     if !initial.is_file() {
         return Err(GaalError::ParseError(
@@ -137,16 +199,16 @@ fn read_source(
     let mut bounded = (&file).take(initial.len());
     let parsed = jsonl_reader(&mut bounded, path)
         .map_err(anyhow::Error::from)
-        .and_then(|reader| parse_conversation_snapshot(reader, path, thread, include_tasks));
+        .and_then(|reader| parse_conversation_snapshot(reader, path, thread, include_tasks, emit));
     let current = fs::metadata(path).map_err(|_| changed_source())?;
     if !same_source(&initial, &file.metadata()?)? || !same_source(&initial, &current)? {
         return Err(changed_source());
     }
-    let events = parsed.map_err(|err| GaalError::ParseError(format!("{err:#}")))?;
+    parsed.map_err(|err| GaalError::ParseError(format!("{err:#}")))?;
     if bounded.limit() != 0 {
         return Err(changed_source());
     }
-    Ok(events)
+    Ok(())
 }
 
 fn same_source(initial: &Metadata, current: &Metadata) -> std::io::Result<bool> {

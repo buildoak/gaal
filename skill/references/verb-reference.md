@@ -191,6 +191,10 @@ Source-backed historical activity slices across a time window.
 | `--engine <ENGINE>` | Filter by `claude`, `codex`, `gemini`, `agy`, `hermes`, or `grok` |
 | `--cwd <CWD>` | Restrict by working directory substring |
 | `--session <ID>` | Render one resolved session only |
+| `--inventory` | Indexed Codex candidates, including carried-in sessions. Pass only explicit RFC3339 bounds |
+| `--events` | Exact Codex conversation JSON for a specific session and two RFC3339 bounds with offsets |
+| `--view all/finals/dialogue` | With events, select v2 including phase, status and native turn ID |
+| `--include-tasks` | Include readable delegation in events except finals |
 | `--skip-subagents` | Hide subagent sessions |
 | `--limit <LIMIT>` | Max DB candidates to render |
 | `--stdout` | Print markdown bundle instead of JSON path metadata |
@@ -199,7 +203,13 @@ Source-backed historical activity slices across a time window.
 
 ### Notes
 
-- `activity` parses raw session sources after DB candidate discovery.
+- `--inventory` lists candidates without reading rollouts. Event and Markdown views read sources.
+- Plain `--events` stays v1. For approvals, read `--events --view dialogue` in source order.
+  Users can steer multiple times per native turn or reply in the next one. Join `turn_id`
+  to `inspect --turns`. The trace prompt counter is independent.
+- `--view finals` requires an explicit assistant `final_answer` phase and completed or absent
+  status. `--view all` shows commentary and unknowns. Null IDs cannot establish a pairing.
+  Window edges cut by message time. An empty view can mean missing phase evidence.
 - Single-session slices keep transcript-shaped sections and add activity frontmatter.
 - This command is not live monitoring and does not inspect running processes.
 
@@ -207,6 +217,7 @@ Source-backed historical activity slices across a time window.
 
 ```bash
 gaal activity --since 1d -H
+gaal activity --session 9ad81c91 --events --view dialogue --since 2026-05-25T00:00:00Z --before 2026-05-26T00:00:00Z
 gaal activity --since 2026-05-25 --before 2026-05-26 --stdout
 gaal activity --session 9ad81c91 --since 2026-05-25 --before 2026-05-26
 ```

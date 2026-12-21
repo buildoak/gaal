@@ -60,64 +60,152 @@ pub(crate) struct ConversationMessage {
     pub ts: String,
     pub role: &'static str,
     pub text: String,
+    #[serde(flatten)]
+    pub evidence: Option<MessageEvidence>,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct MessageEvidence {
+    pub phase: Option<String>,
+    pub turn_id: Option<String>,
+    pub status: Option<String>,
+}
+
+impl ConversationMessage {
+    pub fn is_final(&self) -> bool {
+        self.role == "assistant"
+            && self.evidence.as_ref().is_some_and(|e| {
+                e.phase.as_deref() == Some("final_answer")
+                    && matches!(e.status.as_deref(), None | Some("completed"))
+            })
+    }
 }
 
 struct ConversationCapture<'a> {
     thread: &'a str,
     include_tasks: bool,
-    tasks: Vec<(usize, ConversationMessage)>,
+    active_turn: Option<String>,
+    pending: Option<ConversationMessage>,
+    emit: &'a mut dyn FnMut(ConversationMessage),
 }
 
-/// Read original conversation text using the regular ownership and mirror handling.
+impl ConversationCapture<'_> {
+    fn observe_boundary(&mut self, kind: &str, payload: &Value) {
+        match (kind, payload["type"].as_str()) {
+            ("turn_context", _) | ("event_msg", Some("task_started")) => {
+                self.active_turn = field(payload, "turn_id");
+            }
+            ("session_meta", _)
+            | ("event_msg", Some("task_complete" | "turn_aborted" | "task_aborted")) => {
+                self.active_turn = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn message(
+        &mut self,
+        fresh: bool,
+        role: &'static str,
+        ts: Option<String>,
+        text: String,
+        payload: &Value,
+    ) {
+        let nested = field(
+            &payload["internal_chat_message_metadata_passthrough"],
+            "turn_id",
+        );
+        let direct = field(payload, "turn_id");
+        // A message's own native ID takes priority. If the source
+        // switches IDs without a boundary, do not leak an old context
+        // into subsequent unlabelled messages.
+        let turn_id = match (nested, direct) {
+            (Some(a), Some(b)) if a != b => {
+                self.active_turn = None;
+                None
+            }
+            (Some(id), _) | (_, Some(id)) => {
+                if self
+                    .active_turn
+                    .as_ref()
+                    .is_some_and(|active| active != &id)
+                {
+                    self.active_turn = None;
+                }
+                Some(id)
+            }
+            _ => self.active_turn.clone(),
+        };
+        let evidence = MessageEvidence {
+            phase: field(payload, "phase"),
+            turn_id,
+            status: field(payload, "status"),
+        };
+        if !fresh {
+            // Either representation may arrive first. Keep the original
+            // timestamp/text, enriching only from its verified mirror.
+            if let Some(previous) = self.pending.as_mut().and_then(|m| m.evidence.as_mut()) {
+                merge_claim(&mut previous.phase, evidence.phase);
+                merge_claim(&mut previous.turn_id, evidence.turn_id);
+                if previous.status.is_none()
+                    || previous.status.as_deref() == Some("completed") && evidence.status.is_some()
+                {
+                    previous.status = evidence.status;
+                }
+            }
+            return;
+        }
+        self.flush();
+        self.pending = Some(ConversationMessage {
+            ts: ts.unwrap_or_default(),
+            role,
+            text,
+            evidence: Some(evidence),
+        });
+    }
+
+    fn flush(&mut self) {
+        if let Some(message) = self.pending.take() {
+            (self.emit)(message);
+        }
+    }
+}
+
+// Disagreement cannot establish a phase or a native turn.
+fn merge_claim(previous: &mut Option<String>, next: Option<String>) {
+    if let Some(next) = next {
+        *previous = match previous {
+            Some(old) if *old != next => None,
+            _ => Some(next),
+        };
+    }
+}
+
+/// Apply the normal ownership and mirror rules, retaining just one pending
+/// message so a narrow view never needs to hold the entire conversation.
 pub(crate) fn parse_conversation_snapshot(
     reader: impl BufRead,
     path: &Path,
     expected_thread: &str,
     include_tasks: bool,
-) -> Result<Vec<ConversationMessage>> {
+    mut emit: impl FnMut(ConversationMessage),
+) -> Result<()> {
     let mut capture = ConversationCapture {
         thread: expected_thread,
         include_tasks,
-        tasks: Vec::new(),
+        active_turn: None,
+        pending: None,
+        emit: &mut emit,
     };
-    let events = parse_snapshot(
+    parse_snapshot(
         reader,
         path,
         0,
         &mut SnapshotHints::default(),
         Some(&mut capture),
     )?;
-    let mut events = events.into_iter();
-    let mut messages = Vec::new();
-    let mut cursor = 0;
-    for (index, task) in capture.tasks {
-        messages.extend(
-            events
-                .by_ref()
-                .take(index - cursor)
-                .filter_map(conversation_message),
-        );
-        messages.push(task);
-        cursor = index;
-    }
-    messages.extend(events.filter_map(conversation_message));
-    Ok(messages)
-}
-
-fn conversation_message(event: SessionEvent) -> Option<ConversationMessage> {
-    let (role, content) = match event.kind {
-        EventKind::UserMessage { content } => ("user", content),
-        EventKind::AssistantMessage { content, .. } => ("assistant", content),
-        _ => return None,
-    };
-    let ContentBlock::Text(text) = content.into_iter().next()? else {
-        return None;
-    };
-    Some(ConversationMessage {
-        ts: event.timestamp.unwrap_or_default(),
-        role,
-        text,
-    })
+    capture.flush();
+    Ok(())
 }
 
 fn parse_snapshot(
@@ -196,6 +284,9 @@ fn parse_snapshot(
             .and_then(Value::as_str)
             .unwrap_or_default();
         let should_emit = line_start >= offset;
+        if let Some(capture) = capture.as_deref_mut() {
+            capture.observe_boundary(record_type, payload);
+        }
 
         match record_type {
             "session_meta" => {
@@ -318,7 +409,9 @@ fn parse_snapshot(
                             }
                             let fresh =
                                 conversation.message(true, &text, &record, MessageSource::Legacy);
-                            if fresh && should_emit {
+                            if let Some(capture) = capture.as_deref_mut() {
+                                capture.message(fresh, "user", ts.clone(), text, payload);
+                            } else if fresh && should_emit {
                                 events.push(SessionEvent {
                                     timestamp: ts.clone(),
                                     kind: EventKind::UserMessage {
@@ -342,7 +435,9 @@ fn parse_snapshot(
                                     &record,
                                     MessageSource::Legacy,
                                 );
-                                if fresh && should_emit {
+                                if let Some(capture) = capture.as_deref_mut() {
+                                    capture.message(fresh, "assistant", ts.clone(), text, payload);
+                                } else if fresh && should_emit {
                                     events.push(SessionEvent {
                                         timestamp: ts.clone(),
                                         kind: assistant_message(text, &record, None),
@@ -448,7 +543,15 @@ fn parse_snapshot(
                             conversation.observe_turn(record.pointer("/payload/internal_chat_message_metadata_passthrough/turn_id").and_then(Value::as_str));
                             let fresh =
                                 conversation.message(user, &text, &record, MessageSource::Response);
-                            if fresh && should_emit {
+                            if let Some(capture) = capture.as_deref_mut() {
+                                capture.message(
+                                    fresh,
+                                    if user { "user" } else { "assistant" },
+                                    ts.clone(),
+                                    text,
+                                    payload,
+                                );
+                            } else if fresh && should_emit {
                                 events.push(SessionEvent {
                                     timestamp: ts.clone(),
                                     kind: if user {
@@ -476,14 +579,8 @@ fn parse_snapshot(
                             .collect();
                         if !texts.is_empty() {
                             validate_conversation_timestamp(&record, line_start)?;
-                            capture.tasks.push((
-                                events.len(),
-                                ConversationMessage {
-                                    ts: ts.clone().unwrap_or_default(),
-                                    role: "task",
-                                    text: texts.join("\n"),
-                                },
-                            ));
+                            capture.message(true, "task", ts.clone(), texts.join("\n"), payload);
+                            conversation.pending_mirror = None;
                         }
                     } else if let Some(text) = (!strict && trigger_turn)
                         .then(|| response_message_text(&record, false, true))

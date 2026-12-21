@@ -548,3 +548,178 @@ fn events_reject_wrong_threads_corruption_and_ambiguous_message_timestamps() {
     fs::write(&path, source.lines().next().unwrap()).unwrap();
     reject_source(&scratch, "shorter than its indexed prefix");
 }
+
+fn view(scratch: &Scratch, mode: &str) -> Value {
+    let mut args = event_args(SHORT, START, END);
+    args.extend(["--view", mode]);
+    serde_json::from_str(&cli(scratch, &args)).unwrap()
+}
+
+fn phased(text: &str, phase: &str) -> Value {
+    let mut reply = message("assistant", text);
+    reply["payload"]["phase"] = json!(phase);
+    reply
+}
+
+#[test]
+fn phase_views_preserve_steering_compaction_and_exact_windows_across_compression() {
+    let earlier = "2026-09-19T11:59:59.9999999999Z";
+    let later = "2026-09-19T12:00:00.9999999999Z";
+    let mut approval = message("user", "Use the second option.");
+    approval["payload"]["internal_chat_message_metadata_passthrough"] =
+        json!({"turn_id":"decision"});
+    let mut final_reply = phased("Applied.", "final_answer");
+    final_reply["payload"]["status"] = json!("completed");
+    let (scratch, path) = fixture(&[
+        at(
+            earlier,
+            record(
+                "event_msg",
+                json!({"type":"task_started","turn_id":"proposal"}),
+            ),
+        ),
+        at(earlier, message("user", "Options?")),
+        at(START, phased("Two options.", "final_answer")),
+        at(START, completion("Two options.")),
+        at(
+            START,
+            record(
+                "event_msg",
+                json!({"type":"task_started","turn_id":"decision"}),
+            ),
+        ),
+        at(START, approval),
+        at(START, phased("Checking.", "commentary")),
+        at(
+            START,
+            record(
+                "compacted",
+                json!({"replacement_history":[phased("Copied.","final_answer")]}),
+            ),
+        ),
+        at(START, message("user", "Keep the label.")),
+        at(START, record("turn_context", json!({"turn_id":"decision"}))),
+        at(later, legacy("assistant", "Applied.")),
+        at(later, final_reply),
+        at(later, completion("Applied.")),
+        at(later, message("user", "Another request.")),
+        at(END, phased("Outside.", "final_answer")),
+    ]);
+    let all = view(&scratch, "all");
+    assert_eq!(all["schema"], "gaal.activity.events.v2");
+    assert_eq!(all["view"], "all");
+    assert_eq!(all["events"].as_array().unwrap().len(), 6);
+    assert_eq!(all["events"][2]["phase"], "commentary");
+    let dialogue = view(&scratch, "dialogue");
+    let rows = dialogue["events"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0]["turn_id"], "proposal");
+    assert_eq!(rows[0]["text"], "Two options.");
+    assert_eq!(rows[1]["text"], "Use the second option.");
+    assert_eq!(rows[2]["text"], "Keep the label.");
+    assert_eq!(rows[3]["status"], "completed");
+    assert_eq!(rows[3]["phase"], "final_answer");
+    assert_eq!(rows[3]["ts"], later);
+    assert!(rows[1..4].iter().all(|e| e["turn_id"] == "decision"));
+    assert!(rows[4]["turn_id"].is_null());
+    let finals = view(&scratch, "finals");
+    assert_eq!(finals["events"], json!([rows[0], rows[3]]));
+    let original = read_events(&scratch, SHORT, START, END);
+    assert_eq!(original["schema"], "gaal.activity.events.v1");
+    assert!(original["events"][0].get("phase").is_none());
+    assert_eq!(original["events"].as_array().unwrap().len(), 6);
+
+    let compressed = zstd::encode_all(&fs::read(&path).unwrap()[..], 1).unwrap();
+    fs::write(path.with_extension("jsonl.zst"), compressed).unwrap();
+    fs::remove_file(&path).unwrap();
+    for previous in [all, dialogue, finals] {
+        let current = view(&scratch, previous["view"].as_str().unwrap());
+        assert_eq!(previous["events"], current["events"]);
+    }
+}
+
+#[test]
+fn final_views_never_promote_last_text_unknown_phases_or_incomplete_replies() {
+    let mut incomplete = phased("Unfinished", "final_answer");
+    incomplete["payload"]["status"] = json!("incomplete");
+    let mut direct = legacy("assistant", "Legacy explicit");
+    direct["payload"]["turn_id"] = json!("native");
+    direct["payload"]["phase"] = json!("final_answer");
+    let (scratch, _) = fixture(&[
+        at(START, legacy("user", "Prompt")),
+        at(START, legacy("assistant", "Legacy last")),
+        at(START, completion("Legacy last")),
+        at(START, direct),
+        at(
+            START,
+            record(
+                "event_msg",
+                json!({"type":"task_started","turn_id":"interrupted"}),
+            ),
+        ),
+        at(START, incomplete),
+        at(START, record("event_msg", json!({"type":"turn_aborted"}))),
+        at(START, phased("Unknown", "future_phase")),
+        at(START, phased("Progress", "commentary")),
+        at(START, completion("A completion alone")),
+        at(START, message("user", "Steer")),
+        at(START, message("assistant", "Unlabelled")),
+    ]);
+    let all = view(&scratch, "all");
+    assert!(all["events"][1]["phase"].is_null());
+    assert_eq!(all["events"][3]["status"], "incomplete");
+    assert_eq!(all["events"][4]["phase"], "future_phase");
+    assert!(all["events"][4]["turn_id"].is_null());
+    let finals = view(&scratch, "finals");
+    assert_eq!(finals["events"].as_array().unwrap().len(), 1);
+    assert_eq!(finals["events"][0]["turn_id"], "native");
+    assert_eq!(
+        view(&scratch, "dialogue")["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    reject(run(&scratch, &["activity", "--view", "finals"]), "--events");
+    let mut args = task_event_args();
+    args.extend(["--view", "finals"]);
+    reject(run(&scratch, &args), "--include-tasks");
+}
+
+#[test]
+fn filtered_views_validate_even_discarded_records() {
+    let (scratch, path) = fixture(&[
+        at(START, message("user", "Prompt")),
+        at(START, phased("Done", "final_answer")),
+    ]);
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file, "{}", phased("Invalid time", "commentary")).unwrap();
+    drop(file);
+    let mut args = event_args(SHORT, START, END);
+    args.extend(["--view", "finals"]);
+    reject(run(&scratch, &args), "timestamp");
+}
+
+#[test]
+fn native_message_ids_survive_without_context_and_conflicts_are_not_guessed() {
+    let mut first = message("user", "First");
+    first["payload"]["internal_chat_message_metadata_passthrough"] = json!({"turn_id":"own"});
+    let mut conflict = phased("Conflicting", "commentary");
+    conflict["payload"]["internal_chat_message_metadata_passthrough"] = json!({"turn_id":"one"});
+    conflict["payload"]["turn_id"] = json!("two");
+    let (scratch, _) = fixture(&[
+        at(START, first),
+        at(START, record("turn_context", json!({"turn_id":"before"}))),
+        at(START, conflict),
+        at(START, message("user", "Other")),
+        at(START, legacy("assistant", "Echo")),
+        at(START, phased("Echo", "commentary")),
+        at(START, completion("Echo")),
+    ]);
+    let all = view(&scratch, "all");
+    assert_eq!(all["events"][0]["turn_id"], "own");
+    assert!(all["events"][1]["turn_id"].is_null());
+    assert!(all["events"][2]["turn_id"].is_null());
+    assert_eq!(all["events"][3]["phase"], "commentary");
+    assert_eq!(view(&scratch, "finals")["events"], json!([]));
+}

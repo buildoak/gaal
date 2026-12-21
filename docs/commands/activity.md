@@ -22,6 +22,9 @@ Common flags:
 - `--engine <claude|codex|gemini|agy|hermes|grok>`
 - `--cwd <substring>`
 - `--session <reference>`: render one resolved session only
+- `--inventory` for indexed Codex candidates
+- `--events` for exact Codex messages, optionally with `--view all|dialogue|finals`
+- `--include-tasks` for readable delegation messages with events except finals
 - `--skip-subagents`
 - `--limit <n>`: max DB candidates
 - `--stdout`: print markdown instead of path metadata
@@ -126,6 +129,41 @@ indexed native UUID.
   ]
 }
 ```
+
+## Final answers and approvals
+
+```bash
+gaal activity --session 9ad81c91 --events --view dialogue \
+  --since 2026-05-25T00:00:00Z --before 2026-05-26T00:00:00Z
+```
+
+Plain `--events` keeps its v1 contract. A `--view` selects
+`gaal.activity.events.v2` and adds the selected `view` to the envelope.
+Each event adds `phase`, `status` and `turn_id`. Missing evidence is null.
+
+| View | Returned messages |
+| --- | --- |
+| `all` | All visible conversation messages including commentary and unknown phases |
+| `finals` | Assistant messages explicitly marked `final_answer` with completed or absent status |
+| `dialogue` | Users and those finals, including steering, follow-ups and unanswered requests |
+
+For `all` or `dialogue`, `--include-tasks` also includes readable delegation
+messages. The source is checked in full, including records outside the
+window. Gaal retains the selected messages and validates the snapshot before
+printing. A completion copy, compaction summary, last message or unlabelled
+legacy reply cannot establish a final. Check `--view all` for missing context.
+
+```json
+{"ts":"2026-05-25T03:08:05Z","role":"assistant","text":"Ready for review.","phase":"final_answer","status":"completed","turn_id":"turn-a"}
+```
+
+Use the envelope's `thread_id` and each message's native `turn_id` to look
+up model and effort with `gaal inspect <id> --turns`. Gaal uses message
+metadata or the enclosing recorded task or turn context. The prompt counter
+`turn_number` in `inspect --trace` can advance several times during a single
+execution. Keep messages in source order. An offer and its approval can be
+in different turns. The window includes each message independently and can
+cut through a turn. Widen it when context is missing.
 
 ## Output
 

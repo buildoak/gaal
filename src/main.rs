@@ -178,6 +178,9 @@ enum Commands {
             conflicts_with_all = ["engine", "cwd", "skip_subagents", "force", "stdout", "limit", "human"]
         )]
         events: bool,
+        /// Opt into v2 events with recorded phase and native turn ID.
+        #[arg(long, value_enum, requires = "events")]
+        view: Option<gaal::commands::activity::EventView>,
         /// Include delegated Codex prompts in --events output as role task.
         #[arg(long, requires = "events")]
         include_tasks: bool,
@@ -611,6 +614,7 @@ fn run(cli: Cli) -> Result<(), GaalError> {
             force,
             stdout,
             events,
+            view,
             include_tasks,
             inventory,
             limit,
@@ -634,7 +638,13 @@ fn run(cli: Cli) -> Result<(), GaalError> {
                         "activity --events conflicts with --human".to_string(),
                     ));
                 }
-                return gaal::commands::activity::run_events(session, since, before, include_tasks);
+                return gaal::commands::activity::run_event_view(
+                    session,
+                    since,
+                    before,
+                    include_tasks,
+                    view,
+                );
             }
             let args = gaal::commands::activity::ActivityArgs {
                 since,

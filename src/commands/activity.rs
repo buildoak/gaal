@@ -18,7 +18,7 @@ use crate::render::session_md::{render_session_activity_markdown_with_db, TimeWi
 
 mod events;
 mod inventory;
-pub use events::run as run_events;
+pub use events::{run as run_events, run_view as run_event_view, EventView};
 pub use inventory::run as run_inventory;
 
 #[derive(Debug, Clone)]
