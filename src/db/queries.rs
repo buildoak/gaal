@@ -1245,6 +1245,31 @@ const NOISE_FILTER: &str = "(:hide_noise=0 OR s.total_tools>0
 
 /// List sessions with DB-level filtering.
 pub fn list_sessions(conn: &Connection, filter: &ListFilter) -> Result<Vec<SessionRow>, GaalError> {
+    query_sessions(conn, filter, false, |row, _| row)
+}
+
+/// A bounded listing needs the pre-noise population for its exact totals.
+/// Defer pagination until after the caller checks source timestamp offsets.
+pub(crate) fn listing_candidates(
+    conn: &Connection,
+    filter: &ListFilter,
+) -> Result<Vec<(SessionRow, bool)>, GaalError> {
+    let mut all = filter.clone();
+    all.limit = Some(i64::MAX);
+    query_sessions(conn, &all, true, |row, visible| (row, visible))
+}
+
+fn query_sessions<T>(
+    conn: &Connection,
+    filter: &ListFilter,
+    retain_hidden: bool,
+    map: impl Fn(SessionRow, bool) -> T,
+) -> Result<Vec<T>, GaalError> {
+    let (visibility, keep) = if retain_hidden {
+        (NOISE_FILTER, "1")
+    } else {
+        ("1", NOISE_FILTER)
+    };
     let cwd_like = filter.cwd.as_ref().map(|value| format!("%{value}%"));
     let limit = filter.limit.unwrap_or(50).max(1);
 
@@ -1269,7 +1294,7 @@ pub fn list_sessions(conn: &Connection, filter: &ListFilter) -> Result<Vec<Sessi
             s.parent_id, s.session_type, s.jsonl_path, s.total_input_tokens, s.total_output_tokens,
             s.cache_read_tokens, s.cache_creation_tokens, s.reasoning_tokens,
             s.total_tools, s.total_turns, s.peak_context, s.last_indexed_offset, s.subagent_type,
-            s.gemini_summary
+            s.gemini_summary, COALESCE({visibility}, 0) AS visible
         FROM sessions s
         WHERE (:engine IS NULL OR s.engine = :engine)
           AND (:session_type IS NULL OR s.session_type = :session_type)
@@ -1285,7 +1310,7 @@ pub fn list_sessions(conn: &Connection, filter: &ListFilter) -> Result<Vec<Sessi
           AND (:include_subagents = 1 OR s.session_type != 'subagent')
           AND (:subagent_type IS NULL OR s.subagent_type = :subagent_type)
           AND {turns}
-          AND {NOISE_FILTER}
+          AND {keep}
         ORDER BY {order_by}, s.id ASC
         LIMIT :limit
         "#
@@ -1311,7 +1336,10 @@ pub fn list_sessions(conn: &Connection, filter: &ListFilter) -> Result<Vec<Sessi
 
     let mut out = Vec::new();
     while let Some(row) = rows.next().map_err(db_err)? {
-        out.push(row_to_session(row).map_err(db_err)?);
+        out.push(map(
+            row_to_session(row).map_err(db_err)?,
+            row.get("visible")?,
+        ));
     }
 
     Ok(out)
@@ -1904,24 +1932,27 @@ pub fn get_aggregate(conn: &Connection, filter: &ListFilter) -> Result<Aggregate
     // None to 50, which silently truncated aggregate results.
     aggregate_filter.limit = Some(i64::MAX);
     let sessions = list_sessions(conn, &aggregate_filter)?;
+    Ok(aggregate_rows(&sessions))
+}
 
+pub(crate) fn aggregate_rows(sessions: &[SessionRow]) -> AggregateResult {
     let mut by_engine: HashMap<String, i64> = HashMap::new();
     let mut total_input_tokens = 0_i64;
     let mut total_output_tokens = 0_i64;
 
-    for session in &sessions {
+    for session in sessions {
         total_input_tokens += session.total_input_tokens;
         total_output_tokens += session.total_output_tokens;
         *by_engine.entry(session.engine.clone()).or_insert(0) += 1;
     }
 
-    Ok(AggregateResult {
+    AggregateResult {
         sessions: sessions.len() as i64,
         total_input_tokens,
         total_output_tokens,
-        estimated_cost_usd: estimate_total_cost(&sessions),
+        estimated_cost_usd: estimate_total_cost(sessions),
         by_engine,
-    })
+    }
 }
 
 fn row_to_session(row: &Row<'_>) -> rusqlite::Result<SessionRow> {

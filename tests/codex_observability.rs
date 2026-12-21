@@ -397,3 +397,101 @@ fn status_does_not_migrate_old_sources_for_a_preview() {
         0
     );
 }
+
+#[test]
+fn listing_uses_indexed_evidence_before_pagination_and_aggregation() {
+    let lab = Lab::new();
+    lab.backfill();
+    let db = lab.db();
+    db.execute_batch(
+        "INSERT INTO sessions(id,engine,started_at,ended_at,last_event_at,jsonl_path,total_input_tokens) VALUES
+        ('carried','codex','2026-12-01T00:00:00Z','2026-12-07T00:00:00Z',NULL,'a',1),
+        ('dormant','codex','2026-12-01T00:00:00Z','2026-12-07T00:00:00Z',NULL,'b',2),
+        ('started','claude','2026-12-04T15:00:00-05:00','2026-12-06T00:00:00Z',NULL,'c',4),
+        ('resumed','codex','2026-12-01T00:00:00Z','2026-12-01T10:00:00Z','2026-12-05T05:00:00','d',8),
+        ('ended','codex','2026-12-01T00:00:00Z','2026-12-05T01:00:00Z',NULL,'e',16),
+        ('silent','codex','2026-12-01T00:00:00Z',NULL,NULL,'f',32),
+        ('noise','codex','2026-12-05T03:00:00Z','2026-12-05T03:00:01Z',NULL,'g',64),
+        ('boundary','codex','2026-12-06T00:00:00+04:00',NULL,NULL,'h',128);
+        INSERT INTO facts(session_id,ts,fact_type) VALUES
+        ('carried','2026-12-05T23:59:59.999999999+04:00','assistant_reply'),
+        ('dormant','2026-12-04T19:59:59.999999999Z','command'),
+        ('dormant','2026-12-05T20:00:00.000Z','command'),
+        ('dormant','bad','user_prompt');
+        INSERT INTO codex_turns VALUES('silent','t','2026-12-05T06:00:00Z','demo','high');
+        INSERT INTO session_tags VALUES('carried','x'),('carried','y'),('ended','x');"
+    ).unwrap();
+    let window = [
+        "ls",
+        "--since",
+        "2026-12-05",
+        "--before",
+        "2026-12-06",
+        "--tz",
+        "+04:00",
+    ];
+    let query = |extra: &[&str]| lab.json(&[window.as_slice(), extra].concat());
+    let page = query(&["--limit", "1"]);
+    assert_eq!(
+        page["query_window"],
+        json!({"from":"2026-12-04T20:00:00Z","to":"2026-12-05T20:00:00Z","field":"activity","semantics":"[from,to)"})
+    );
+    assert_eq!(page["shown"], 1);
+    assert_eq!(page["total"], 5);
+    assert_eq!(page["total_unfiltered"], 6);
+    assert_eq!(page["sessions"][0]["id"], "carried");
+    assert_eq!(
+        page["sessions"][0]["matched_at"],
+        "2026-12-05T19:59:59.999999999Z"
+    );
+    assert_eq!(page["sessions"][0]["carried_in"], true);
+    let agg = query(&["--aggregate", "--limit", "1"]);
+    assert_eq!(agg["sessions"], page["total"]);
+    assert_eq!(agg["query_window"], page["query_window"]);
+    assert_eq!(agg["total_input_tokens"], 61);
+    assert_eq!(query(&["--all", "--aggregate"])["sessions"], 6);
+    assert_eq!(query(&["--started"])["total"], 1);
+    assert_eq!(query(&["--started", "--all"])["total"], 2);
+    assert_eq!(
+        query(&["--sort", "started"])["sessions"][0]["id"],
+        "started"
+    );
+    assert_eq!(query(&["--tag", "x", "--tag", "y"])["total"], 1);
+    assert_eq!(
+        query(&["--turn-model", "demo", "--effort", "high"])["sessions"][0]["id"],
+        "silent"
+    );
+    assert!(lab
+        .run(&[window.as_slice(), &["-H"]].concat(), 0)
+        .contains("Matched"));
+    let inventory = lab.json(&[
+        "activity",
+        "--inventory",
+        "--since",
+        "2026-12-04T20:00:00Z",
+        "--before",
+        "2026-12-05T20:00:00Z",
+    ]);
+    assert!(inventory["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["id"] == "dormant"));
+    assert!(!query(&["--all"])["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["id"] == "dormant"));
+    let instant = lab.json(&[
+        "ls",
+        "--since",
+        "2026-12-05T19:59:59.999999999Z",
+        "--before",
+        "2026-12-05T20:00:00Z",
+        "--tz",
+        "-08:00",
+    ]);
+    assert_eq!(instant["total"], 1);
+    lab.run(&["ls", "--since", "today", "--before", "today"], 11);
+    lab.run(&["ls", "--since", "today", "--tz", "+28:00"], 11);
+}

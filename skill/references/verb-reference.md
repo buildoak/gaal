@@ -71,7 +71,10 @@ Fleet view across sessions.
 | `--session-type <TYPE>` | Filter by `coordinator`, `standalone`, or `subagent` |
 | `--subagent-type <TYPE>` | Filter by subagent type (e.g. `gsd-heavy`, `gsd-coordinator`, `Explore`) |
 | `--since <SINCE>` | Lower bound; supports durations/dates such as `1d` or `2026-03-01` |
-| `--before <BEFORE>` | Upper bound date/time |
+| `--before <BEFORE>` | Exclusive upper bound, default now |
+| `--started` | Only starts in the window. Default is indexed activity, newest match first |
+| `--tz <ZONE>` | Interpret today, yesterday and naive dates in local time (default), utc or ±HH:MM |
+| `--turn-model`, `--effort` | Require both on the same indexed Codex turn anywhere in the session |
 | `--cwd <CWD>` | Restrict by working directory substring |
 | `--tag <TAG>` | Restrict by tag (repeatable; AND logic) |
 | `--sort <SORT>` | `started`, `ended`, `tokens`, `cost`, or `duration` |
@@ -85,7 +88,11 @@ Fleet view across sessions.
 
 - Default JSON output is an object with session metadata plus a `sessions` array.
 - In normal mode `gaal ls` hides noise; use `--all` to see everything.
-- Use `--aggregate` for token totals and grouped counts.
+- `--aggregate` uses the same noise filter and counts lifetime tokens for selected sessions.
+- For the old UTC start view use `--started --tz utc`. The upper date is now exclusive.
+- `matched_at` is the latest indexed start, end, last event, fact or Codex turn in the window.
+  Check `carried_in` for work started earlier. Bare overlap can include idle sessions in
+  `activity --inventory`. Verify precise messages with `activity --events`.
 
 ### Examples
 

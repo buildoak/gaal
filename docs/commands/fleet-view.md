@@ -11,8 +11,10 @@ gaal ls [OPTIONS]
 ## Flags
 
 - `--engine <claude|codex|gemini|agy|hermes|grok>`
-- `--since <duration|date>`
-- `--before <date|timestamp>`
+- `--since <duration|date|timestamp>` (inclusive)
+- `--before <date|timestamp>` (exclusive)
+- `--started` for session starts only
+- `--tz <local|utc|±HH:MM>` for calendar bounds (default `local`)
 - `--cwd <substring>`
 - `--tag <tag>`: repeatable, AND semantics
 - `--session-type <coordinator|standalone|subagent>`
@@ -23,6 +25,34 @@ gaal ls [OPTIONS]
 - `--all`: include short/noise sessions
 - `--skip-subagents`: hide subagent rows
 - `-H`, `--human`
+
+### Find work across midnight
+
+```bash
+gaal ls --since today --session-type coordinator --all
+gaal ls --since yesterday --before today --tz +04:00
+gaal ls --since 2026-06-01 --before 2026-06-02 --started --tz utc
+```
+
+With either bound, Gaal now matches **indexed activity**. A session qualifies
+when its start, end, last recorded event, a fact or a Codex turn has a timestamp
+in `[since,before)`. An idle interval spanning the window is insufficient.
+A missing lower bound is open. The upper bound defaults to the query time.
+The latest match sorts first unless you specify `--sort`. Without bounds
+the default order remains newest start first.
+
+`today`, `yesterday` and dates mean midnight in the selected zone. A duration
+such as `1d` means 24 elapsed hours. Explicit RFC3339 offsets take precedence.
+Gaal compares instants with nanosecond precision and treats old offset-free
+index timestamps as UTC. Supply an explicit offset for an ambiguous local time.
+
+Earlier versions selected UTC starts and included the upper date. To reproduce
+that calendar selection use `--started --tz utc` and pass the **following**
+midnight to `--before`. The same exclusive upper bound applies to timestamps.
+
+This is historical evidence from the index. Events absent from it can be
+missed. For Codex, [activity --inventory](activity.md) reports overlapping
+candidates including idle spans. Verify actual messages with `activity --events`.
 
 ### Mixed Codex threads
 
@@ -44,7 +74,7 @@ A partial cost would understate the total. See [usage fields](../formats.md#code
 
 Default output is an envelope with:
 
-- `query_window`
+- `query_window` with UTC bounds and, for bounded queries, `field` and `semantics`
 - optional `filter`
 - `shown`
 - `total`
@@ -53,9 +83,17 @@ Default output is an envelope with:
 
 Each `sessions` row includes the indexed session summary fields shown in the example below, including `id`, `engine`, `model`, `cwd`, timestamps, duration, token totals, `peak_context`, `tools_used`, `headline`, `task` (same value as headline), `session_type`, `subagent_type` (when present), and `parent_id` (for subagents).
 
+Windowed rows add `matched_at` (latest qualifying timestamp) and `carried_in`
+when a known start can be compared to a lower bound. Human output shows the
+matched time in that mode. The displayed model and turn filters describe the
+session as a whole. A matching turn can fall outside the requested window.
+
 ## Aggregate Mode
 
-`--aggregate` switches from per-session rows to totals. Aggregate mode returns totals plus engine buckets instead of a `sessions` list.
+`--aggregate` switches from per-session rows to totals. It counts whole sessions and their lifetime tokens,
+ignores pagination and includes the window for bounded queries. Aggregates
+now apply the same noise filter as rows. Use `--all` to include short sessions
+with no tools or Codex commands.
 
 ## Human Output
 

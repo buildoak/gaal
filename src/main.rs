@@ -47,21 +47,27 @@ enum Commands {
         /// Filter by subagent type (e.g. gsd-heavy, gsd-coordinator, Explore).
         #[arg(long)]
         subagent_type: Option<String>,
-        /// Lower bound: duration/date (for example: 1d, 2026-03-01).
+        /// Indexed activity since today, a duration, date or RFC3339 instant (inclusive).
         #[arg(long)]
         since: Option<String>,
-        /// Upper bound date/time.
+        /// Exclusive upper bound. Dates mean midnight. Defaults to now with --since.
         #[arg(long)]
         before: Option<String>,
+        /// Match only session starts in the window. Combine with --tz utc for UTC days.
+        #[arg(long)]
+        started: bool,
+        /// Time zone for today and dates without offsets (local, utc, +04:00, -05:00).
+        #[arg(long, default_value = "local", allow_hyphen_values = true)]
+        tz: String,
         /// Substring match on working directory.
         #[arg(long)]
         cwd: Option<String>,
         /// Filter by tag (repeatable, AND logic).
         #[arg(long)]
         tag: Vec<String>,
-        /// Sort field.
-        #[arg(long, value_enum, default_value_t = LsSort::Started)]
-        sort: LsSort,
+        /// Default order is latest match in a window, otherwise newest start.
+        #[arg(long, value_enum)]
+        sort: Option<LsSort>,
         /// Max number of results.
         #[arg(long, default_value_t = 10)]
         limit: usize,
@@ -509,6 +515,8 @@ fn run(cli: Cli) -> Result<(), GaalError> {
             effort,
             since,
             before,
+            started,
+            tz,
             cwd,
             tag,
             sort,
@@ -529,9 +537,11 @@ fn run(cli: Cli) -> Result<(), GaalError> {
                 }),
                 since,
                 before,
+                started,
+                tz,
                 cwd,
                 tag,
-                sort: Some(convert_ls_sort(sort)),
+                sort: sort.map(convert_ls_sort),
                 limit: usize_to_i64("limit", limit)?,
                 aggregate,
                 human_readable: human,

@@ -200,6 +200,18 @@ enable scheduled indexing, install agent-mux, or generate handoffs unless I
 explicitly approve that step.
 ```
 
+## Find sessions active today
+
+```bash
+gaal ls --since today -H
+gaal ls --since today --started --tz utc
+```
+
+Time filters now match indexed activity, including resumed sessions. Days use
+local midnight by default. For UTC starts use the second command. `--before`
+is exclusive, so use the following date for a full day. `--all` includes
+short sessions in both listings and aggregates. See [window semantics](docs/commands/fleet-view.md#find-work-across-midnight).
+
 ## Recover a Codex decision
 
 ```bash

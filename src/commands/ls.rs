@@ -1,7 +1,9 @@
-use std::collections::{HashMap, HashSet};
+mod window;
+
+use std::collections::HashMap;
 use std::path::Path;
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
+use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
 use clap::{ArgAction, Args, ValueEnum};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
@@ -41,6 +43,12 @@ pub struct LsArgs {
     /// Upper time bound (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM`, RFC3339).
     #[arg(long)]
     pub before: Option<String>,
+    /// Match only session starts.
+    #[arg(long)]
+    pub started: bool,
+    /// Calendar time zone.
+    #[arg(long, default_value = "local", allow_hyphen_values = true)]
+    pub tz: String,
     /// Filter by working-directory substring.
     #[arg(long)]
     pub cwd: Option<String>,
@@ -102,6 +110,10 @@ pub struct SessionSummary {
     pub model: String,
     pub cwd: String,
     pub started_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carried_in: Option<bool>,
     pub ended_at: Option<String>,
     pub duration_secs: u64,
     pub tokens: TokenUsage,
@@ -120,6 +132,8 @@ pub struct SessionSummary {
 
 #[derive(Debug, Clone, Serialize)]
 struct AggregateJson {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    query_window: Option<QueryWindow>,
     sessions: i64,
     total_input_tokens: i64,
     total_output_tokens: i64,
@@ -143,60 +157,98 @@ struct LsEnvelope {
 /// Time window for queries
 #[derive(Debug, Clone, Serialize)]
 struct QueryWindow {
-    from: String,
+    from: Option<String>,
     to: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    field: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    semantics: Option<&'static str>,
 }
 
 /// Run `gaal ls`.
 pub fn run(args: LsArgs) -> Result<(), GaalError> {
-    let conn = open_db_readonly()?;
+    let now = Utc::now();
+    let window = window::Window::new(&args, now)?;
+    let mut db = open_db_readonly()?;
+    let conn = db.transaction()?;
     let filter = build_filter(&args)?;
-
+    let query_window = window.as_ref().map(|w| QueryWindow {
+        from: w.since.map(format_rfc3339),
+        to: format_rfc3339(w.before),
+        field: Some(w.field()),
+        semantics: Some("[from,to)"),
+    });
+    if args.human_readable {
+        if let Some(q) = &query_window {
+            eprintln!(
+                "{} in [{}, {})",
+                q.field.unwrap(),
+                q.from.as_deref().unwrap_or("unbounded"),
+                q.to
+            );
+        }
+    }
+    let (mut rows, total, total_unfiltered, matched) = if let Some(w) = &window {
+        let selection = w.select(&conn, &filter, &args)?;
+        let total = selection.rows.len();
+        (
+            selection.rows,
+            total,
+            selection.unfiltered,
+            selection.matched,
+        )
+    } else {
+        let rows =
+            filter_rows_by_all_tags(&conn, queries::list_sessions(&conn, &filter)?, &args.tag)?;
+        let complete = args.aggregate || args.tag.len() > 1;
+        let total = if complete {
+            rows.len()
+        } else {
+            count_sessions(&conn, &filter)? as usize
+        };
+        let unfiltered = if filter.hide_noise && !args.aggregate {
+            let mut all = filter.clone();
+            all.hide_noise = false;
+            if complete {
+                filter_rows_by_all_tags(&conn, queries::list_sessions(&conn, &all)?, &args.tag)?
+                    .len()
+            } else {
+                count_sessions(&conn, &all)? as usize
+            }
+        } else {
+            total
+        };
+        (rows, total, unfiltered, HashMap::new())
+    };
     if args.aggregate {
-        let aggregate = queries::get_aggregate(&conn, &filter)?;
-        let mut payload = AggregateJson {
+        let aggregate = queries::aggregate_rows(&rows);
+        let payload = AggregateJson {
+            query_window,
             sessions: aggregate.sessions,
             total_input_tokens: aggregate.total_input_tokens,
             total_output_tokens: aggregate.total_output_tokens,
             estimated_cost_usd: aggregate.estimated_cost_usd,
             by_engine: aggregate.by_engine,
         };
-
-        if requires_precise_aggregate(&args) {
-            payload = build_precise_aggregate(&conn, &filter, &args.tag)?;
-        }
         output::json::print_json(&payload).map_err(GaalError::from)?;
         return Ok(());
     }
-
-    let rows = queries::list_sessions(&conn, &filter)?;
-    let mut rows = filter_rows_by_all_tags(&conn, rows, &args.tag)?;
     if rows.is_empty() {
         return Err(no_sessions_error(&conn)?);
     }
-    let total = if args.tag.len() > 1 {
-        rows.len()
-    } else {
-        count_sessions(&conn, &filter)? as usize
-    };
-    let total_unfiltered = if filter.hide_noise {
-        let mut all = filter.clone();
-        all.hide_noise = false;
-        if args.tag.len() > 1 {
-            filter_rows_by_all_tags(&conn, queries::list_sessions(&conn, &all)?, &args.tag)?.len()
-        } else {
-            count_sessions(&conn, &all)? as usize
-        }
-    } else {
-        total
-    };
     let is_filtered = total_unfiltered > total;
     rows.truncate(args.limit.max(1) as usize);
-    let now = Utc::now();
-    let summaries = rows
-        .into_iter()
-        .map(|row| build_summary(&conn, row, now))
-        .collect::<Result<Vec<_>, _>>()?;
+    let summaries =
+        rows.into_iter()
+            .map(|row| {
+                let mut summary = build_summary(&conn, row, now)?;
+                summary.matched_at = matched.get(&summary.id).copied().map(format_rfc3339);
+                summary.carried_in = window.as_ref().and_then(|w| w.since).and_then(|from| {
+                    parse_timestamp(&summary.started_at).map(|start| start < from)
+                });
+                Ok::<_, GaalError>(summary)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
     let shown = summaries.len();
 
     if args.human_readable {
@@ -214,7 +266,15 @@ pub fn run(args: LsArgs) -> Result<(), GaalError> {
         }
     } else {
         // JSON mode: output envelope with query_window
-        let query_window = build_query_window(&conn, &filter)?;
+        let query_window = match query_window {
+            Some(q) => q,
+            None => QueryWindow {
+                from: get_earliest_session_date(&conn)?,
+                to: format_rfc3339(now),
+                field: None,
+                semantics: None,
+            },
+        };
         let envelope = LsEnvelope {
             query_window,
             filter: if is_filtered {
@@ -260,40 +320,6 @@ fn no_sessions_error(conn: &Connection) -> Result<GaalError, GaalError> {
     }
 }
 
-fn requires_precise_aggregate(args: &LsArgs) -> bool {
-    args.tag.len() > 1
-}
-
-fn build_precise_aggregate(
-    conn: &Connection,
-    filter: &ListFilter,
-    tags: &[String],
-) -> Result<AggregateJson, GaalError> {
-    let mut all_filter = filter.clone();
-    all_filter.limit = Some(i64::MAX);
-
-    let mut rows = queries::list_sessions(conn, &all_filter)?;
-    rows = filter_rows_by_all_tags(conn, rows, tags)?;
-
-    let mut by_engine: HashMap<String, i64> = HashMap::new();
-    let mut total_input_tokens = 0_i64;
-    let mut total_output_tokens = 0_i64;
-
-    for row in &rows {
-        total_input_tokens += row.total_input_tokens;
-        total_output_tokens += row.total_output_tokens;
-        *by_engine.entry(row.engine.clone()).or_insert(0) += 1;
-    }
-
-    Ok(AggregateJson {
-        sessions: rows.len() as i64,
-        total_input_tokens,
-        total_output_tokens,
-        estimated_cost_usd: queries::estimate_total_cost(&rows),
-        by_engine,
-    })
-}
-
 impl LsEngine {
     fn as_str(self) -> &'static str {
         match self {
@@ -320,19 +346,9 @@ impl LsSort {
 }
 
 fn build_filter(args: &LsArgs) -> Result<ListFilter, GaalError> {
-    let since = args
-        .since
-        .as_deref()
-        .map(|raw| parse_time_bound(raw, false))
-        .transpose()?;
-    let before = args
-        .before
-        .as_deref()
-        .map(|raw| parse_time_bound(raw, true))
-        .transpose()?;
     // Multi-tag intersection runs before truncation. The usual single-tag
     // query, effort/model and noise filters all run in SQLite before LIMIT.
-    let limit = Some(if args.tag.len() > 1 {
+    let limit = Some(if args.tag.len() > 1 || args.aggregate {
         i64::MAX
     } else {
         args.limit.max(1)
@@ -343,9 +359,9 @@ fn build_filter(args: &LsArgs) -> Result<ListFilter, GaalError> {
         engine: args.engine.map(|engine| engine.as_str().to_string()),
         turn_model: args.turn_model.clone(),
         effort: args.effort.clone(),
-        hide_noise: !args.all && !args.aggregate,
-        since,
-        before,
+        hide_noise: !args.all,
+        since: None,
+        before: None,
         cwd: args.cwd.clone(),
         tag,
         sort_by: args.sort.map(|sort| sort.as_str().to_string()),
@@ -356,93 +372,8 @@ fn build_filter(args: &LsArgs) -> Result<ListFilter, GaalError> {
     })
 }
 
-fn parse_time_bound(raw: &str, upper_bound: bool) -> Result<String, GaalError> {
-    let value = raw.trim();
-    if value.is_empty() {
-        return Err(GaalError::ParseError("empty time bound".to_string()));
-    }
-
-    if let Some(relative_dt) = parse_relative_datetime(value, upper_bound) {
-        return Ok(format_rfc3339(relative_dt));
-    }
-
-    if let Ok(dt) = DateTime::parse_from_rfc3339(value) {
-        return Ok(format_rfc3339(dt.with_timezone(&Utc)));
-    }
-
-    for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"] {
-        if let Ok(naive) = NaiveDateTime::parse_from_str(value, fmt) {
-            return Ok(format_rfc3339(DateTime::<Utc>::from_naive_utc_and_offset(
-                naive, Utc,
-            )));
-        }
-    }
-
-    if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
-        let naive = if upper_bound {
-            date.and_hms_opt(23, 59, 59)
-        } else {
-            date.and_hms_opt(0, 0, 0)
-        };
-        if let Some(ts) = naive {
-            return Ok(format_rfc3339(DateTime::<Utc>::from_naive_utc_and_offset(
-                ts, Utc,
-            )));
-        }
-    }
-
-    Err(GaalError::ParseError(format!(
-        "invalid time bound `{value}` (expected duration like 1h, date, or RFC3339)"
-    )))
-}
-
-fn parse_relative_datetime(raw: &str, upper_bound: bool) -> Option<DateTime<Utc>> {
-    let lower = raw.to_ascii_lowercase();
-    let now = Utc::now();
-
-    if lower == "today" {
-        let date = now.date_naive();
-        let naive = if upper_bound {
-            date.and_hms_opt(23, 59, 59)?
-        } else {
-            date.and_hms_opt(0, 0, 0)?
-        };
-        return Some(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc));
-    }
-
-    if lower == "yesterday" {
-        let date = now.date_naive() - chrono::TimeDelta::try_days(1)?;
-        let naive = if upper_bound {
-            date.and_hms_opt(23, 59, 59)?
-        } else {
-            date.and_hms_opt(0, 0, 0)?
-        };
-        return Some(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc));
-    }
-
-    let split_idx = lower.find(|c: char| !c.is_ascii_digit())?;
-    if split_idx == 0 || split_idx >= lower.len() {
-        return None;
-    }
-
-    let amount = lower[..split_idx].parse::<i64>().ok()?;
-    if amount < 0 {
-        return None;
-    }
-
-    let delta = match &lower[split_idx..] {
-        "s" => chrono::TimeDelta::try_seconds(amount)?,
-        "m" => chrono::TimeDelta::try_minutes(amount)?,
-        "h" => chrono::TimeDelta::try_hours(amount)?,
-        "d" => chrono::TimeDelta::try_days(amount)?,
-        "w" => chrono::TimeDelta::try_weeks(amount)?,
-        _ => return None,
-    };
-    Some(now - delta)
-}
-
 fn format_rfc3339(dt: DateTime<Utc>) -> String {
-    dt.to_rfc3339_opts(SecondsFormat::Secs, true)
+    dt.to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
 fn filter_rows_by_all_tags(
@@ -454,13 +385,10 @@ fn filter_rows_by_all_tags(
         return Ok(rows);
     }
 
-    let required: HashSet<&str> = tags.iter().map(String::as_str).collect();
     let mut filtered = Vec::with_capacity(rows.len());
 
     for row in rows {
-        let row_tags = queries::get_tags(conn, &row.id)?;
-        let tag_set: HashSet<&str> = row_tags.iter().map(String::as_str).collect();
-        if required.iter().all(|tag| tag_set.contains(tag)) {
+        if has_all_tags(conn, &row, tags)? {
             filtered.push(row);
         }
     }
@@ -468,12 +396,20 @@ fn filter_rows_by_all_tags(
     Ok(filtered)
 }
 
+fn has_all_tags(conn: &Connection, row: &SessionRow, tags: &[String]) -> Result<bool, GaalError> {
+    if tags.len() <= 1 {
+        return Ok(true);
+    }
+    let row_tags = queries::get_tags(conn, &row.id)?;
+    Ok(tags.iter().all(|t| row_tags.contains(t)))
+}
+
 fn parse_timestamp(value: &str) -> Option<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(value) {
         return Some(dt.with_timezone(&Utc));
     }
 
-    for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"] {
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M"] {
         if let Ok(naive) = NaiveDateTime::parse_from_str(value, fmt) {
             return Some(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc));
         }
@@ -501,6 +437,8 @@ fn build_summary(
         model: row.model.unwrap_or_else(|| "unknown".to_string()),
         cwd,
         started_at: row.started_at,
+        matched_at: None,
+        carried_in: None,
         ended_at: row.ended_at,
         duration_secs,
         tokens: TokenUsage {
@@ -524,7 +462,9 @@ fn resolve_headline(conn: &Connection, row: &SessionRow) -> Result<Option<String
         }
     }
 
-    if row.session_type == "subagent" {
+    // Codex spawn summaries have no child file path, so the path match
+    // below can never succeed. Avoid replaying a large rollout per child.
+    if row.session_type == "subagent" && row.engine != "codex" {
         if let Some(description) = parent_subagent_description(conn, row)? {
             return Ok(Some(description));
         }
@@ -652,25 +592,6 @@ fn truncate_cwd(path: &str) -> String {
         .to_string()
 }
 
-/// Build query window based on filter parameters
-fn build_query_window(conn: &Connection, filter: &ListFilter) -> Result<QueryWindow, GaalError> {
-    let now = Utc::now();
-
-    let from = if let Some(since) = &filter.since {
-        since.clone()
-    } else {
-        // Get earliest session date from DB, default to 10 days ago if none
-        match get_earliest_session_date(conn) {
-            Ok(Some(earliest)) => earliest,
-            _ => format_rfc3339(now - chrono::TimeDelta::try_days(10).unwrap_or_default()),
-        }
-    };
-
-    let to = filter.before.clone().unwrap_or_else(|| format_rfc3339(now));
-
-    Ok(QueryWindow { from, to })
-}
-
 /// Get the earliest session date from the database
 fn get_earliest_session_date(conn: &Connection) -> Result<Option<String>, GaalError> {
     let mut stmt =
@@ -692,12 +613,26 @@ impl HumanReadable for Vec<SessionSummary> {
         }
 
         // Show Type column when any session is a subagent (i.e. --include-subagents is active)
+        let time_header = if self[0].matched_at.is_some() {
+            "Matched"
+        } else {
+            "Started"
+        };
         let has_subagents = self.iter().any(|s| s.session_type == "subagent");
 
         if has_subagents {
             let headers = [
-                "ID", "Type", "Task", "Engine", "Started", "Duration", "Tokens", "Peak", "Tools",
-                "Model", "CWD",
+                "ID",
+                "Type",
+                "Task",
+                "Engine",
+                time_header,
+                "Duration",
+                "Tokens",
+                "Peak",
+                "Tools",
+                "Model",
+                "CWD",
             ];
             let col_kinds = [
                 ColumnKind::Fixed,    // ID
@@ -742,7 +677,9 @@ impl HumanReadable for Vec<SessionSummary> {
                         type_badge,
                         session.headline.clone().unwrap_or_else(|| "-".to_string()),
                         session.engine.clone(),
-                        format_timestamp(&session.started_at),
+                        format_timestamp(
+                            session.matched_at.as_ref().unwrap_or(&session.started_at),
+                        ),
                         format_duration(u64_to_i64_saturating(session.duration_secs)),
                         tokens,
                         peak,
@@ -755,7 +692,15 @@ impl HumanReadable for Vec<SessionSummary> {
             print_table_with_kinds(&headers, &rows, &col_kinds);
         } else {
             let headers = [
-                "ID", "Task", "Engine", "Started", "Duration", "Tokens", "Peak", "Tools", "Model",
+                "ID",
+                "Task",
+                "Engine",
+                time_header,
+                "Duration",
+                "Tokens",
+                "Peak",
+                "Tools",
+                "Model",
                 "CWD",
             ];
             let col_kinds = [
@@ -788,7 +733,9 @@ impl HumanReadable for Vec<SessionSummary> {
                         id,
                         session.headline.clone().unwrap_or_else(|| "-".to_string()),
                         session.engine.clone(),
-                        format_timestamp(&session.started_at),
+                        format_timestamp(
+                            session.matched_at.as_ref().unwrap_or(&session.started_at),
+                        ),
                         format_duration(u64_to_i64_saturating(session.duration_secs)),
                         tokens,
                         peak,
@@ -933,6 +880,8 @@ mod tests {
             session_type: None,
             since: None,
             before: None,
+            started: false,
+            tz: "local".into(),
             cwd: None,
             tag: Vec::new(),
             sort: None,
@@ -959,6 +908,8 @@ mod tests {
             subagent_type: None,
             since: None,
             before: None,
+            started: false,
+            tz: "local".into(),
             cwd: None,
             tag: Vec::new(),
             sort: None,
@@ -984,6 +935,8 @@ mod tests {
             subagent_type: None,
             since: None,
             before: None,
+            started: false,
+            tz: "local".into(),
             cwd: None,
             tag: Vec::new(),
             sort: None,
