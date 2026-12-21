@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+## 2026-12-21 — 0.6.0
+
+### Changes for existing users
+
+- [Session lists](docs/commands/fleet-view.md) with time bounds now find
+  indexed activity, including work that started before the window. Calendar
+  dates use local time and `--before` is exclusive. For UTC start dates, add
+  `--started --tz utc` and pass the following midnight as the upper bound.
+- [Search](docs/commands/search-recall.md) now requires all ordinary query
+  terms in one fact. Use `--any` for the previous broad match. Quoted phrases
+  and explicit query operators remain available.
+- Codex is the only currently supported engine. The other parsers remain
+  available for historical archives.
+
+### Session discovery and review
+
+- Filter command evidence by session when listing and counting results.
+  This avoids scanning unrelated command histories even for short lists.
+- Inspect Codex [message windows](docs/commands/activity.md) with
+  `activity --events --view finals` for explicit final answers or
+  `--view dialogue` for user messages and finals. Views expose phase, status
+  and native turn identity where recorded. Plain `--events` retains v1 JSON.
+- The [agent skill](skill/SKILL.md) recommends one retry after two seconds
+  only for a pending search refresh. A pending refresh leaves the search
+  outcome unknown.
+
+### Indexing and upgrades
+
 - Refresh search for small Codex changes without rebuilding unrelated sessions.
   Preserve pending work across interruptions and overlapping writers.
 
