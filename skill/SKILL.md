@@ -84,6 +84,12 @@ gaal create-handoff latest --dry-run    # preview handoff generation
 
 ## First Launch
 
+Before debugging or upgrading, run `command -v gaal`, `type -a gaal`, and
+`which -a gaal` in the affected shell. Follow symlinks and compare `--version`
+on each distinct path, including the absolute path in any scheduled job.
+Verify that the shell and scheduler use the intended binary and report the
+same version.
+
 Do not guess setup. If Gaal is new on this machine or checkout, read:
 
 - `skill/references/first-run.md`
