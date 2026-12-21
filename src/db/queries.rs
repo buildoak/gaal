@@ -1234,6 +1234,15 @@ fn turn_condition(conn: &Connection, filter: &ListFilter) -> Result<&'static str
            AND (:effort IS NULL OR effort=:effort))")
 }
 
+// Without statistics SQLite can probe every command in the corpus for each
+// short Codex session. Limit this correlated probe to the session's own facts.
+const NOISE_FILTER: &str = "(:hide_noise=0 OR s.total_tools>0
+               OR julianday(COALESCE(s.ended_at,'now')) >= julianday(s.started_at,'+30 seconds')
+               OR (s.engine='codex' AND EXISTS (
+                   SELECT 1 FROM facts f INDEXED BY idx_facts_session_ts
+                   WHERE f.session_id=s.id AND f.fact_type='command'
+               )))";
+
 /// List sessions with DB-level filtering.
 pub fn list_sessions(conn: &Connection, filter: &ListFilter) -> Result<Vec<SessionRow>, GaalError> {
     let cwd_like = filter.cwd.as_ref().map(|value| format!("%{value}%"));
@@ -1276,11 +1285,7 @@ pub fn list_sessions(conn: &Connection, filter: &ListFilter) -> Result<Vec<Sessi
           AND (:include_subagents = 1 OR s.session_type != 'subagent')
           AND (:subagent_type IS NULL OR s.subagent_type = :subagent_type)
           AND {turns}
-          AND (:hide_noise=0 OR s.total_tools>0
-               OR julianday(COALESCE(s.ended_at,'now')) >= julianday(s.started_at,'+30 seconds')
-               OR (s.engine='codex' AND EXISTS (
-                   SELECT 1 FROM facts f WHERE f.session_id=s.id AND f.fact_type='command'
-               )))
+          AND {NOISE_FILTER}
         ORDER BY {order_by}, s.id ASC
         LIMIT :limit
         "#
@@ -1443,11 +1448,7 @@ pub fn count_sessions(conn: &Connection, filter: &ListFilter) -> Result<i64, Gaa
           AND (:include_subagents = 1 OR s.session_type != 'subagent')
           AND (:subagent_type IS NULL OR s.subagent_type = :subagent_type)
           AND {turns}
-          AND (:hide_noise=0 OR s.total_tools>0
-               OR julianday(COALESCE(s.ended_at,'now')) >= julianday(s.started_at,'+30 seconds')
-               OR (s.engine='codex' AND EXISTS (
-                   SELECT 1 FROM facts f WHERE f.session_id=s.id AND f.fact_type='command'
-               )))
+          AND {NOISE_FILTER}
     "#
     );
 
@@ -2315,6 +2316,42 @@ pub fn set_meta(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<(
         },
     )?;
     Ok(())
+}
+
+#[test]
+fn noise_probe_ignores_unrelated_commands() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    db.execute_batch(
+        "INSERT INTO sessions (id,engine,started_at,ended_at,jsonl_path)
+         VALUES ('short','codex','2026-01-01','2026-01-01','a'),
+                ('other','codex','2026-01-01','2026-01-01','b');",
+    )
+    .unwrap();
+    let check = || {
+        let mut stmt = db
+            .prepare(&format!(
+                "SELECT count(*) FROM sessions s WHERE s.id='short' AND {NOISE_FILTER}"
+            ))
+            .unwrap();
+        let n: i64 = stmt.query_row([true], |row| row.get(0)).unwrap();
+        assert_eq!(n, 0);
+        stmt.get_status(rusqlite::StatementStatus::VmStep)
+    };
+    let before = check();
+    db.execute_batch(
+        "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<4096)
+         INSERT INTO facts (session_id,ts,fact_type) SELECT 'other','a','command' FROM seq;",
+    )
+    .unwrap();
+    assert!(check() <= before + 32);
+    let filter = ListFilter {
+        hide_noise: true,
+        ..Default::default()
+    };
+    assert_eq!(count_sessions(&db, &filter).unwrap(), 1);
+    assert_eq!(list_sessions(&db, &filter).unwrap()[0].id, "other");
+    assert_eq!(get_aggregate(&db, &filter).unwrap().sessions, 1);
 }
 
 #[test]
