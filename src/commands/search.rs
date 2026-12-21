@@ -28,6 +28,9 @@ use crate::output::json::print_json;
 pub struct SearchArgs {
     /// Free-text query.
     pub query: String,
+    /// Match any plain term instead of requiring all terms.
+    #[arg(long)]
+    pub any: bool,
     /// Time window lower bound (for example: 30d, 12h, 2026-03-01, RFC3339).
     #[arg(long, default_value = "30d")]
     pub since: String,
@@ -152,6 +155,7 @@ pub fn run(args: SearchArgs) -> Result<(), GaalError> {
         skipped_invalid_timestamps,
     } = search_facts_with_context(
         &args.query,
+        args.any,
         args.field,
         args.limit,
         args.context,
@@ -298,7 +302,7 @@ pub fn search_facts(
     field_filter: SearchField,
     limit: usize,
 ) -> Result<Vec<SearchResult>, GaalError> {
-    Ok(search_facts_with_context(query, field_filter, limit, 2, None, None, None)?.results)
+    Ok(search_facts_with_context(query, false, field_filter, limit, 2, None, None, None)?.results)
 }
 
 #[derive(Default)]
@@ -317,8 +321,54 @@ fn validate_limit(limit: usize) -> Result<(), GaalError> {
     Ok(())
 }
 
+// Change only implicit, unfielded term lists. In particular "+one two"
+// still makes the second term optional, and a quoted phrase stays intact.
+fn parse_search_query(
+    mut parser: QueryParser,
+    query: &str,
+    any: bool,
+) -> Result<Box<dyn Query>, GaalError> {
+    use tantivy::query_grammar::{parse_query, UserInputAst, UserInputLeaf};
+    let ast = parse_query(query)
+        .or_else(|err| {
+            // Code like sqrt(36) can collide with grouping syntax. Preserve
+            // every word instead of accepting a partially parsed query.
+            if query.contains(['"', '\'', '\\', ':'])
+                || query.split_whitespace().any(|word| {
+                    matches!(word, "AND" | "OR" | "NOT") || word.starts_with(['+', '-', '('])
+                })
+                || !query.contains(['(', '['])
+            {
+                return Err(err);
+            }
+            let quoted = query
+                .split_whitespace()
+                .map(|w| format!("\"{w}\""))
+                .collect::<Vec<_>>()
+                .join(" ");
+            parse_query(&quoted)
+        })
+        .map_err(|_| GaalError::ParseError("Invalid search syntax".into()))?;
+    if let UserInputAst::Clause(terms) = &ast {
+        let plain = terms.iter().all(|(op, node)| {
+            let UserInputAst::Leaf(leaf) = node else {
+                return false;
+            };
+            op.is_none()
+                && matches!(leaf.as_ref(), UserInputLeaf::Literal(lit) if lit.field_name.is_none())
+        });
+        if plain && !any {
+            parser.set_conjunction_by_default();
+        }
+    }
+    parser
+        .build_query_from_user_input_ast(ast)
+        .map_err(|err| GaalError::ParseError(format!("Invalid search expression: {err}")))
+}
+
 fn search_facts_with_context(
     query: &str,
+    any: bool,
     field_filter: SearchField,
     limit: usize,
     context: usize,
@@ -332,9 +382,6 @@ fn search_facts_with_context(
     }
 
     let (index, fast) = open_existing_index()?;
-    if sessions.as_ref().is_some_and(HashSet::is_empty) {
-        return Ok(SearchMatches::default());
-    }
     let fields = resolve_fields(&index.schema())?;
     let reader = index
         .reader_builder()
@@ -343,14 +390,15 @@ fn search_facts_with_context(
         .map_err(map_tantivy_err)?;
     let searcher = reader.searcher();
 
-    let parser = QueryParser::for_index(&index, vec![fields.subject, fields.detail]);
-    // Use lenient parsing so that special characters like parentheses,
-    // brackets, etc. don't cause hard parse failures. Tantivy's strict
-    // parser treats () as grouping operators which breaks queries like
-    // "sqrt(36)". Lenient mode drops unparseable fragments and returns
-    // partial results.
-    let (parsed_query, _parse_errors) = parser.parse_query_lenient(query);
+    let parsed_query = parse_search_query(
+        QueryParser::for_index(&index, vec![fields.subject, fields.detail]),
+        query,
+        any,
+    )?;
 
+    if sessions.as_ref().is_some_and(HashSet::is_empty) {
+        return Ok(SearchMatches::default());
+    }
     let mut snippet_generator =
         SnippetGenerator::create(&searcher, parsed_query.as_ref(), fields.detail)
             .map_err(map_tantivy_err)?;

@@ -595,3 +595,52 @@ fn attribution_uses_the_right_evidence_for_each_verb_across_fact_types() {
         assert_eq!(result["sessions"][0]["fact_type"], latest, "{verb}");
     }
 }
+
+#[test]
+fn plain_search_requires_all_terms_and_preserves_explicit_expressions() {
+    let f = Fixture::new();
+    f.conn.execute_batch(
+        "INSERT INTO facts(session_id,ts,turn_number,fact_type,subject,detail) VALUES
+         ('aaaaaaaa','2026-12-05T01:00:00Z',1,'command',NULL,'cargo test'),
+         ('aaaaaaaa','2026-12-05T02:00:00Z',2,'command',NULL,'test the entire long example with cargo'),
+         ('aaaaaaaa','2026-12-05T03:00:00Z',3,'command',NULL,'cargo build'),
+         ('aaaaaaaa','2026-12-05T04:00:00Z',4,'command',NULL,'unit test'),
+         ('aaaaaaaa','2026-12-05T05:00:00Z',5,'command','cargo','test'),
+         ('aaaaaaaa','2026-12-05T06:00:00Z',6,'command',NULL,'src/main.rs sqrt(36)'),
+         ('aaaaaaaa','2026-12-05T07:00:00Z',7,'command',NULL,'src/main.rs sqrt(42)');"
+    ).unwrap();
+    f.build();
+    let search = |q: &str| f.json(&["search", q, "--since", "2026-12-01"]);
+    let defaults = f.run(&["search", "--help"]);
+    let help = String::from_utf8(defaults.stdout).unwrap();
+    for text in ["--any", "30d", "default: all", "default: 20"] {
+        assert!(help.contains(text), "{help}");
+    }
+    let both = search("cargo test");
+    assert_eq!(both["total"], 3);
+    assert_eq!(both["results"], search("cargo AND test")["results"]);
+    let turns: Vec<_> = both["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["turn"].as_u64().unwrap())
+        .collect();
+    assert!(
+        turns.iter().position(|t| *t == 1).unwrap() < turns.iter().position(|t| *t == 2).unwrap()
+    );
+    assert!(turns.contains(&5));
+    let any = f.json(&["search", "cargo test", "--any", "--since", "2026-12-01"]);
+    assert_eq!(any["total"], 5);
+    assert_eq!(any["results"], search("cargo OR test")["results"]);
+    assert_eq!(search("+cargo test")["total"], 4);
+    assert_eq!(search("cargo -build")["total"], 3);
+    assert_eq!(search("detail:cargo AND detail:test")["total"], 2);
+    assert_eq!(search("\"cargo test\"")["total"], 1);
+    assert_eq!(search("src/main.rs sqrt(36)")["total"], 1);
+    assert_eq!(search("src/main.rs")["total"], 2);
+    let miss = f.error(&["search", "cargo missing", "--since", "2026-12-01"], 1);
+    assert!(miss["hint"].as_str().unwrap().contains("--any"));
+    for invalid in ["", "\"cargo test", "badfield:value"] {
+        f.error(&["search", invalid, "--since", "2026-12-01"], 11);
+    }
+}

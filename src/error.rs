@@ -173,7 +173,7 @@ fn no_results_message(command: &str) -> (String, String, String) {
         "search" => (
             "No indexed facts matched that search query.".to_string(),
             "gaal search \"build failure\" --since 30d -H".to_string(),
-            "Try a broader term, a wider `--since` window, or a different `--field` filter.".to_string(),
+            "Try `--any` for any term, widen `--since`, or change `--field`.".to_string(),
         ),
         "who" => (
             "No sessions matched that attribution query.".to_string(),
@@ -248,7 +248,12 @@ fn not_found_message(command: &str, target: &str) -> (String, String, String) {
 
 fn parse_error_message(command: &str, detail: &str) -> (String, String, String) {
     match command {
-        "search" if detail.contains("empty") || detail.contains("query") => (
+        "search" if detail.starts_with("Invalid search") => (
+            detail.to_string(),
+            "gaal search '\"cargo test\"'".to_string(),
+            "Check operators, fields and balanced quotes. Use inner double quotes for a phrase.".to_string(),
+        ),
+        "search" if detail.contains("empty") => (
             "The search query is empty.".to_string(),
             "gaal search \"database migration\" -H".to_string(),
             "Provide a non-empty query string, or use `gaal ls --since 30d -H` if you want to browse sessions instead of search fact text.".to_string(),

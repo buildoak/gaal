@@ -230,8 +230,12 @@ enum Commands {
 
     /// Full-text search over indexed facts.
     Search {
-        /// Search query.
+        /// Require all plain terms in one fact. Keep inner quotes for a phrase, e.g. '"cargo test"'.
+        /// Tantivy operators such as AND, OR and field selectors remain available.
         query: Option<String>,
+        /// Broaden plain searches to match any term (previous default).
+        #[arg(long)]
+        any: bool,
         /// Time window lower bound.
         #[arg(long, default_value = "30d")]
         since: String,
@@ -675,6 +679,7 @@ fn run(cli: Cli) -> Result<(), GaalError> {
         }
         Commands::Search {
             query,
+            any,
             since,
             cwd,
             engine,
@@ -686,6 +691,7 @@ fn run(cli: Cli) -> Result<(), GaalError> {
                 .ok_or_else(|| GaalError::ParseError("search query cannot be empty".to_string()))?;
             let args = gaal::commands::search::SearchArgs {
                 query,
+                any,
                 since,
                 cwd,
                 engine: engine.map(convert_engine_string),

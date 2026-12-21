@@ -262,7 +262,9 @@ echo "$OUTPUT" | jq '.'
 
 ## 6. `search`
 
-Full-text search over indexed facts.
+Plain terms must all occur in one indexed fact. Use `--any` for the previous
+any-term behavior. Keep inner quotes for adjacent terms. Explicit Tantivy
+operators such as `AND`, `OR` and field selectors are supported.
 
 ### Flags
 
@@ -273,14 +275,16 @@ Full-text search over indexed facts.
 | `--cwd <CWD>` | Restrict by working directory |
 | `--engine <ENGINE>` | Restrict by engine |
 | `--field <FIELD>` | `prompts`, `replies`, `commands`, `errors`, `files`, or `all` |
-| `--context <CONTEXT>` | Context lines around each match |
+| `--context <CONTEXT>` | Snippet budget of 120 plus 80 characters per unit (default 2) |
 | `--limit <LIMIT>` | Max number of results |
 | `-H, --human` | Human-readable output |
 
 ### Example
 
 ```bash
-gaal search "gaussian moat" --field commands --limit 5 -H
+gaal search "cargo test" --field commands --limit 5 -H
+gaal search '"cargo test"' --field commands
+gaal search --any "compile build"
 ```
 
 ---

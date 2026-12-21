@@ -8,7 +8,30 @@ Purpose: full-text search over indexed facts using Tantivy.
 gaal search [OPTIONS] [QUERY]
 ```
 
+## Matching
+
+```bash
+gaal search "release approval"
+gaal search --any "release approval"
+gaal search '"release approval"'
+gaal search 'detail:release AND (approval OR approved)'
+```
+
+The first command requires **all terms in one fact**, in any order across its
+subject and detail. Shell quotes keep the query together. The second restores
+the previous any-term default. The third passes quotes through to Tantivy for
+adjacent tokens in order within one field. Matching uses indexed tokens, so
+case and punctuation can normalize. Quote code or paths inside the query if
+punctuation collides with operators.
+
+Explicit Boolean operators, grouping, field selectors and required or excluded
+terms use Tantivy syntax. For example, `+release approval` requires release
+and boosts approval. Results retain BM25 ranking. Invalid expressions return
+exit 11. A valid query with no eligible hits returns exit 1.
+
 ## Flags
+
+- `--any` matches any plain term
 
 - `--since <duration|date>`: default `30d`
 - `--cwd <substring>`

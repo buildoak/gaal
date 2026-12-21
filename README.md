@@ -221,7 +221,12 @@ gaal inspect <session-id> --turns --commands
 gaal recall "release approval" --strict --format summary
 ```
 
-Search uses indexed facts. Recall uses generated handoffs, which may be missing,
+Search now requires all plain terms in one indexed fact. Use
+`gaal search --any "release approval"` for either word or
+`gaal search '"release approval"'` for a phrase.
+[Search syntax](docs/commands/search-recall.md#matching) includes explicit Boolean operators.
+
+Recall uses generated handoffs, which may be missing,
 stale or unrelated to the query. Check `match_kind` and `coverage` before relying
 on a summary. A long-running thread can switch models or efforts. Use
 `inspect --turns` to identify the native turn behind a command.
