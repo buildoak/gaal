@@ -1,34 +1,36 @@
 # gaal
 
+**`strace` for AI coding agents.** Search local Codex history, find the
+session that edited a file, or pick up another agent’s work.
+
+I often ask one agent what I just told another while they're both still
+running. Here's what that looks like after almost a year of coding on my
+Mac mini. My archive holds **27,653 sessions** and **1,141,513 indexed facts**.
+
+```text
+383 Codex sessions ran 2,383 successful Gaal read commands
+  |
+  +-- 912  search                 Where did we decide that?
+  +-- 908  inspect / transcript   What happened in that session?
+  |          |
+  |          +-- 787 targeted a different session
+  |                +-- 633 Codex    151 Claude Code    3 Gemini
+  |
+  +-- 563  five other commands    e.g. gaal who wrote src/main.rs
+```
+
+Subagents made **416 of those 787** cross-session reads. In one
+[tennis research audit](https://github.com/buildoak/tennis-xgboost-autoresearch/blob/main/docs/final-pipeline-audit-2026-03-17.md#dimension-1-agent-trace-audit),
+the edit counter said zero across 20 sessions. The traces showed that
+all 20 had applied patches.
+
+*One local archive, Jan 8–Dec 23, 2026, including older imports. Command
+counts cover Mar 1–Dec 22 and require a standalone command with exit code
+zero. [Counting details](#how-i-counted).*
+
 **Current support is limited to Codex.** Other parsers remain available for
 older archives. Their compatibility with current releases is unverified.
-
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Platforms](https://img.shields.io/badge/platforms-macOS-lightgrey)
-
-![Gaal turns 2.92B raw trace tokens into 45.4M transcript tokens across 10,015 paired Codex sessions](assets/gaal-metrics-banner-v1.png)
-
-<p align="center">
-  <em>One local corpus, July 2026: 20.8K sessions, 782K facts. Across 10,015
-  paired Codex sessions: 2.92B raw tokens → 45.4M transcript tokens (64.4x
-  smaller). Search: 12 ms median; 25.8M raw tokens → 51.8K transcript tokens in
-  1.43 s.</em>
-</p>
-
-**Turn harness logs into transparent and traceable knowledge layer**
-
-Gaal is `strace` for AI coding agents: a local CLI for traceability,
-observability, and continuity across agent sessions.
-
-Gaal indexes local Codex traces so agents can find sessions, inspect commands,
-trace decisions to their sources and prepare handoffs. See the
-[upgrade guide](docs/codex-upgrade.md) to recover missing history.
-
-Not a cloud platform. Not a daemon. Raw traces stay the evidence; Gaal builds
-the smaller token-efficient markdown views and navigation tools around them.
-
-Agent-first is literal here: JSON by default, source-backed, and built for the
-next run that has to inherit the mess.
+See the [upgrade guide](docs/codex-upgrade.md) to recover missing history.
 
 ## Why This Exists
 
@@ -615,6 +617,31 @@ gaal create-handoff latest --dry-run
   }
 ]
 ```
+
+## How I counted
+
+The archive snapshot includes top-level sessions, automation and subagents
+from several tools. I counted indexed sessions and facts on one Mac mini
+at 02:31 Dubai time on December 23, 2026. The first session dates to January 8.
+
+For usage I counted standalone Gaal read commands in agent traces with a
+recorded success and exit code zero. I excluded help, shell pipelines,
+duplicate timestamp-and-command groups and runs from the Gaal development
+directory. The other 563 calls were `resolve` (186), `ls` (145), `recall`
+(136), `who` (73) and `activity` (23).
+
+For a cross-session read, the first argument to `inspect` or `transcript`
+had to match a different indexed session ID that had already started.
+That linked 246 callers to 319 distinct target sessions. Several commands
+can refer to the same session. A successful exit alone can't tell me
+whether an agent got the answer it needed.
+
+### Earlier performance sample
+
+In July 2026, the archive contained 20.8K sessions and 782K facts.
+Across 10,015 paired Codex sessions, 2.92B raw tokens became 45.4M
+transcript tokens (64.4× smaller). Median search time was 12 ms on that
+snapshot.
 
 ## Architecture
 
